@@ -9,7 +9,8 @@ import vm from 'node:vm';
 const DIR = new URL('../extension/nhso-endpoint-helper/', import.meta.url);
 const SCRIPTS = ['rules.js', 'content.js'].map(name => fs.readFileSync(new URL(name, DIR), 'utf8'));
 const BEHALF = '/authencode/nhso-endpoint/create/behalf';
-const START = Date.parse('2026-12-09T10:00:00+07:00');
+// Noon by the clock of the machine running the test: the helper compares the claim time with the PC's own clock.
+const START = new Date(2026, 11, 9, 12, 0, 0).getTime();
 
 class Element {
     constructor(props = {}) {

@@ -15,6 +15,7 @@ PROJECT_DIR="${NAE_DEPLOY_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 REMOTE=origin
 BRANCH=main
 PM2="${NAE_PM2:-pm2}"
+BACKUP_DIR="${NAE_BACKUP_DIR:-$HOME}"
 HEALTH_URL="${NAE_HEALTH_URL:-http://127.0.0.1:3005/api/health}"
 FRONTEND_URL="${NAE_FRONTEND_URL:-http://127.0.0.1:5174/}"
 HEALTH_TIMEOUT="${NAE_HEALTH_TIMEOUT:-90}"
@@ -163,8 +164,17 @@ preflight() {
     [ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] || die "ต้องอยู่ที่ branch $BRANCH (ตอนนี้: $(git rev-parse --abbrev-ref HEAD))"
     local dirty
     dirty=$(git status --porcelain --untracked-files=no)
-    [ -z "$dirty" ] || die "มีไฟล์ที่ถูกแก้บนเซิร์ฟเวอร์ ไม่ deploy ทับ:
-$dirty"
+    if [ -n "$dirty" ]; then
+        local backup="$BACKUP_DIR/nae-local-changes-$(date +%Y%m%d-%H%M).patch"
+        die "มีไฟล์ที่ถูกแก้บนเซิร์ฟเวอร์ ไม่ deploy ทับ:
+$dirty
+
+ถ้าเป็นไฟล์ที่ไม่ได้ใช้ (เช่น lock ของ pnpm เพราะเซิร์ฟเวอร์ใช้ npm) ให้สำรองแล้วคืนไฟล์ แล้วรัน deploy.sh ใหม่:
+  cd $PROJECT_DIR
+  git diff > $backup
+  git checkout -- .
+ถ้าไม่แน่ใจว่าไฟล์ไหนสำคัญ อย่าเพิ่งคืน ให้ส่งรายการข้างบนให้ผู้ดูแลโค้ดดูก่อน"
+    fi
     [ -f .env ] || die "ไม่พบไฟล์ .env"
     if [ -n "$(tail -c 1 .env)" ]; then printf '\n' >> .env; ok ".env ไม่มีขึ้นบรรทัดใหม่ท้ายไฟล์ เติมให้แล้ว (กันค่าติดกัน)"; fi
     ok "พร้อม (branch $BRANCH, ไม่มีไฟล์ที่ถูกแก้)"

@@ -76,6 +76,7 @@ async function setup(t, { envFile = 'JWT_SECRET=x\nRESTRICTED_HOSTS=naeline.khos
     const bin = path.join(root, 'bin');
     fs.mkdirSync(bin);
     for (const [name, body] of [['npm', FAKE_NPM], ['pm2', FAKE_PM2]]) fs.writeFileSync(path.join(bin, name), body, { mode: 0o755 });
+    fs.mkdirSync(path.join(root, 'backup'));
     const log = path.join(root, 'calls.log');
     fs.writeFileSync(log, '');
 
@@ -88,7 +89,7 @@ async function setup(t, { envFile = 'JWT_SECRET=x\nRESTRICTED_HOSTS=naeline.khos
             cwd: root,
             env: {
                 ...process.env, ...GIT_ENV, PATH: `${bin}:${process.env.PATH}`, NAE_DEPLOY_DIR: server, NAE_DEPLOY_ANYTIME: '1', NAE_HEALTH_TIMEOUT: '3',
-                NAE_HEALTH_URL: `http://127.0.0.1:${fake.port}/api/health`, NAE_FRONTEND_URL: `http://127.0.0.1:${fake.port}/`, FAKE_LOG: log, ...extraEnv
+                NAE_BACKUP_DIR: path.join(root, 'backup'), NAE_HEALTH_URL: `http://127.0.0.1:${fake.port}/api/health`, NAE_FRONTEND_URL: `http://127.0.0.1:${fake.port}/`, FAKE_LOG: log, ...extraEnv
             },
             stdio: ['ignore', 'pipe', 'pipe']
         });
@@ -98,7 +99,7 @@ async function setup(t, { envFile = 'JWT_SECRET=x\nRESTRICTED_HOSTS=naeline.khos
         child.on('close', code => resolve({ code, output }));
     });
     return {
-        fake, server, run, publish,
+        fake, server, run, publish, backupDir: path.join(root, 'backup'),
         calls: () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean),
         head: () => git(server, 'rev-parse', '--short', 'HEAD'),
         originHead: () => git(origin, 'rev-parse', '--short', 'main'),
@@ -173,6 +174,18 @@ test('files edited on the server stop the deploy', async t => {
     assert.match(result.output, /app\.txt/);
     assert.equal(s.head(), before);
     assert.deepEqual(s.calls(), []);
+
+    // The message tells how to back the change up and put the file back; doing that unblocks the deploy.
+    const backup = /git diff > (\S+\.patch)/.exec(result.output)?.[1];
+    assert.ok(backup, 'the message names the backup file');
+    assert.match(result.output, /git checkout -- \./);
+    assert.ok(backup.startsWith(path.dirname(s.file('.env')) === s.server ? s.backupDir : ''), 'backup goes to the backup folder');
+    execFileSync('bash', ['-c', `git diff > "${backup}" && git checkout -- .`], { cwd: s.server });
+    assert.match(fs.readFileSync(backup, 'utf8'), /edited on the server/, 'the change is kept in the backup');
+
+    const again = await s.run(['--yes']);
+    assert.equal(again.code, 0, again.output);
+    assert.equal(s.head(), s.originHead());
 });
 
 test('a server commit that is not on GitHub stops the deploy', async t => {

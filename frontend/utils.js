@@ -1,5 +1,10 @@
 // utils.js
 
+/** สิทธิบัตรทอง: HOSxP (pttype.hipdata_code) ใช้ "UCS" ส่วนข้อมูลบางแหล่งใช้ "UC" */
+export function isUcRight(pcode) {
+    return ['UC', 'UCS'].includes(String(pcode || '').trim().toUpperCase());
+}
+
 /**
  * แปลงข้อมูล Array ของ Object เป็น CSV และดาวน์โหลด
  */

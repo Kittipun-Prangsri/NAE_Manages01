@@ -1,3 +1,5 @@
+import { isUcRight } from './utils.js';
+
 // Cache for Khlong Hat geojson map
 let geojsonCache = null;
 let systemThemeListenerBound = false;
@@ -721,8 +723,8 @@ export const ui = {
             ? Number(hosxpStats.completedTreatmentEndpointCount || 0)
             : data.filter(i => i.color_status === 'GREEN').length;
 
-        // Calculate UC Pending Count (RED + YELLOW and Pcode = 'UC')
-        const ucPendingItems = data.filter(i => (i.color_status === 'RED' || i.color_status === 'YELLOW') && String(i.pcode).toUpperCase() === 'UC');
+        // Calculate UC Pending Count (RED + YELLOW UC visits)
+        const ucPendingItems = data.filter(i => (i.color_status === 'RED' || i.color_status === 'YELLOW') && isUcRight(i.pcode));
         const ucPendingCount = ucPendingItems.length;
 
         // Calculate Outstanding UC Money

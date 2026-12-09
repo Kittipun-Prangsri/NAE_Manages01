@@ -4,7 +4,7 @@ import { ui, getClaimStatusPresentation } from './ui.js';
 import { appState, domRefs, TRACKER_PAGE_SIZE, TRACKER_COLUMN_FILTERS, activeColumnFilterField } from './state.js';
 import { handleApiResponse } from './auth.js';
 import { escapeHtml } from './uploader.js';
-import { exportToCsv } from './utils.js';
+import { exportToCsv, isUcRight } from './utils.js';
 import { notify, confirmDialog } from './notify.js';
 
 export function closeTrackerColumnFilterMenu() {
@@ -270,12 +270,12 @@ export function getFilteredAndSortedTrackerData() {
 
         if (dashboardFilter.mode === 'uc-pending') {
             data = data.filter(item =>
-                String(item.pcode || '').toUpperCase() === 'UC'
+                isUcRight(item.pcode)
                 && ['RED', 'YELLOW'].includes(String(item.color_status || '').toUpperCase())
             );
         } else if (dashboardFilter.mode === 'uc-debtor') {
             data = data.filter(item =>
-                String(item.pcode || '').toUpperCase() === 'UC'
+                isUcRight(item.pcode)
                 && Number(item.uc_money || 0) > 0
             );
         }

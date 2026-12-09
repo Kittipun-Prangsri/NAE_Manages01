@@ -1,6 +1,8 @@
 node_modules
 .env
 dist
+dist.new
+dist.prev
 .DS_Store
 package-lock.json
 puppeteer_session/

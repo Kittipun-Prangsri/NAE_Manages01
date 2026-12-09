@@ -246,14 +246,40 @@ export function setupTrackerColumnFilters() {
     });
 }
 
-export function getFilteredAndSortedTrackerData() {
-    let data = [...appState.rawTableData];
+// The table lists the live HOSxP rows when they loaded, otherwise the synced ones.
+export function getTrackerSourceRows() {
+    return appState.lgoTableData.length > 0 ? appState.lgoTableData : appState.rawTableData;
+}
+
+// Live rows carry the server's open-endpoint flag; synced rows only their colour.
+function isUcPendingRow(item) {
+    if (typeof item.uc_pending === 'boolean') return item.uc_pending;
+    return isUcRight(item.pcode) && ['RED', 'YELLOW'].includes(String(item.color_status || '').toUpperCase());
+}
+
+// A group clicked in Smart Group Insights is one exact name, not a text search.
+const INSIGHT_GROUPS = {
+    department: { field: 'department', emptyLabel: 'ไม่ระบุแผนก' },
+    tambon: { field: 'subdistrict_name', emptyLabel: 'ไม่ระบุตำบล' }
+};
+
+export function getFilteredAndSortedTrackerData(source = getTrackerSourceRows()) {
+    let data = [...source];
+    // Card colours and patient names come from the synced row of the same VN.
+    const trackedByVn = new Map(appState.rawTableData.map(row => [String(row.vn), row]));
 
     const dashboardFilter = appState.trackerDashboardFilter;
     if (dashboardFilter?.value) {
         const query = dashboardFilter.value.toLowerCase();
+        const insightGroup = dashboardFilter.mode ? INSIGHT_GROUPS[dashboardFilter.type] : null;
         if (dashboardFilter.type === 'status') {
-            data = data.filter(item => String(item.color_status || '').toLowerCase() === query);
+            data = data.filter(item => {
+                const status = source === appState.rawTableData ? item : trackedByVn.get(String(item.vn));
+                return String(status?.color_status || '').toLowerCase() === query;
+            });
+        } else if (insightGroup) {
+            data = data.filter(item =>
+                (String(item[insightGroup.field] || '').trim() || insightGroup.emptyLabel) === dashboardFilter.value);
         } else {
             const fields = dashboardFilter.type === 'department'
                 ? ['department']
@@ -269,10 +295,7 @@ export function getFilteredAndSortedTrackerData() {
         }
 
         if (dashboardFilter.mode === 'uc-pending') {
-            data = data.filter(item =>
-                isUcRight(item.pcode)
-                && ['RED', 'YELLOW'].includes(String(item.color_status || '').toUpperCase())
-            );
+            data = data.filter(isUcPendingRow);
         } else if (dashboardFilter.mode === 'uc-debtor') {
             data = data.filter(item =>
                 isUcRight(item.pcode)
@@ -285,7 +308,7 @@ export function getFilteredAndSortedTrackerData() {
     if (searchFilter) {
         const query = searchFilter.toLowerCase();
         data = data.filter(item => {
-            return Object.values(item).some(val =>
+            return Object.values({ ...trackedByVn.get(String(item.vn)), ...item }).some(val =>
                 String(val || '').toLowerCase().includes(query)
             );
         });
@@ -314,33 +337,6 @@ export function getFilteredAndSortedTrackerData() {
     return data;
 }
 
-export function getSortedLgoTableData() {
-    const data = [...appState.lgoTableData];
-    const sortBy = appState.trackerSortBy;
-    const sortDesc = appState.trackerSortDesc;
-
-    if (sortBy) {
-        data.sort((a, b) => {
-            let valA = a[sortBy];
-            let valB = b[sortBy];
-
-            if (valA !== null && valB !== null && !isNaN(valA) && !isNaN(valB) && String(valA).trim() !== '' && String(valB).trim() !== '') {
-                valA = Number(valA);
-                valB = Number(valB);
-            } else {
-                valA = String(valA || '').toLowerCase();
-                valB = String(valB || '').toLowerCase();
-            }
-
-            if (valA < valB) return sortDesc ? 1 : -1;
-            if (valA > valB) return sortDesc ? -1 : 1;
-            return 0;
-        });
-    }
-
-    return data;
-}
-
 export function applyTrackerColumnFilters(data = []) {
     const filters = Object.entries(appState.trackerColumnFilters || {})
         .filter(([, values]) => Array.isArray(values));
@@ -365,15 +361,19 @@ export function updateTrackerColumnFilterHeaders() {
 
 export function renderTrackerTable() {
     const data = getFilteredAndSortedTrackerData();
-    const baseTableData = appState.lgoTableData.length > 0 ? getSortedLgoTableData() : data;
-    const columnFilteredData = applyTrackerColumnFilters(baseTableData);
-    const tableData = columnFilteredData;
+    const tableData = applyTrackerColumnFilters(data);
     const hasColumnFilters = Object.values(appState.trackerColumnFilters || {}).some(values => Array.isArray(values));
     const hasFilters = Boolean(appState.trackerDashboardFilter?.value || appState.trackerSearchFilter || hasColumnFilters);
     ui.renderTable(tableData, appState.trackerSortBy, appState.trackerSortDesc, appState.trackerCurrentPage, TRACKER_PAGE_SIZE);
     ui.renderTrackerDashboardFilter(appState.trackerDashboardFilter, data.length);
     updateTrackerColumnFilterHeaders();
-    ui.updateStats(data, hasFilters ? null : appState.hosxpStats);
+    // The cards keep counting synced rows: all of them, or those listed while filtering.
+    const listed = new Set(data.map(item => String(item.vn)));
+    const isFiltering = Boolean(appState.trackerDashboardFilter?.value || appState.trackerSearchFilter);
+    const statRows = isFiltering
+        ? appState.rawTableData.filter(item => listed.has(String(item.vn)))
+        : appState.rawTableData;
+    ui.updateStats(statRows, hasFilters ? null : appState.hosxpStats);
     ui.initTiltEffect();
 }
 

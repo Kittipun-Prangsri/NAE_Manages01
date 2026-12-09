@@ -7,17 +7,31 @@ const fakePool = rows => {
     return { calls, query: async (sql, params) => { calls.push({ sql, params }); return [rows]; } };
 };
 
-test('pending อปท./การรถไฟ: one row per right, zero when a right has none', async () => {
-    const pool = fakePool([{ pttype: '16', cnt: 2, money: '1250.50' }]);
+test('pending อปท./การรถไฟ from HOSxP: open visits only, zero when a right has none', async () => {
+    const pool = {
+        query: async sql => {
+            if (/FROM temp_authen_code/.test(sql)) return [[{ cid: 'closed' }]];
+            if (/INNER JOIN visit_pttype/.test(sql)) return [[]];
+            return [[
+                { vn: '1', cid: 'a', pttype: '16', uc_money: '1000.50' },
+                { vn: '2', cid: 'b', pttype: '16', uc_money: 250 },
+                { vn: '3', cid: 'closed', pttype: '16', uc_money: 999 }
+            ]];
+        }
+    };
     assert.deepEqual(await getOtherRightsPending(pool, '2026-11-24', 'hosxp'), [
         { label: 'อปท.', count: 2, money: 1250.5 },
         { label: 'การรถไฟ', count: 0, money: 0 }
     ]);
-    assert.deepEqual(pool.calls[0].params, ['2026-11-24', ['16', '43']]);
-    assert.match(pool.calls[0].sql, /FROM vn_stat/);
+});
 
-    const tracker = fakePool([]);
-    await getOtherRightsPending(tracker, '2026-11-24', 'tracker');
+test('pending อปท./การรถไฟ from the synced table', async () => {
+    const tracker = fakePool([{ pttype: '43', cnt: 1, money: '480' }]);
+    assert.deepEqual(await getOtherRightsPending(tracker, '2026-11-24', 'tracker'), [
+        { label: 'อปท.', count: 0, money: 0 },
+        { label: 'การรถไฟ', count: 1, money: 480 }
+    ]);
+    assert.deepEqual(tracker.calls[0].params, ['2026-11-24', ['16', '43']]);
     assert.match(tracker.calls[0].sql, /FROM visit_tracking/);
 });
 

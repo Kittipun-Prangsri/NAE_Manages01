@@ -41,6 +41,7 @@ import { downloadNhsoReport, cleanOldDownloads } from '../jobs/download-nhso.js'
 import { thaidAppLink } from '../jobs/thaidLogin.js';
 import { buildOtherRightsFlexContents, getOtherRightsPending, isEndpointRight } from './endpointRights.js';
 import { bangkokNowHHMM } from './endpointCandidates.js';
+import { getOpenVisits, summarizeOpenVisits } from './openEndpoints.js';
 import { createTelegramLink, ensureUserAccessColumns, getEndpointAccess } from './telegramLink.js';
 import { ensureLogTable as ensureEndpointLogTable, listAuthenCases, listManualEndpointCases, recordManualEndpoint, runEndpointBatch } from '../jobs/nhso-endpoint.js';
 import { keepAliveNhsoSession, getNhsoSessionStatusInfo } from '../jobs/keep-alive-nhso.js';
@@ -388,30 +389,13 @@ async function sendLineReplyFlexSummary(replyToken, queryDate, targetId = null) 
         if (hosxpPool) {
             try {
                 const [
-                    [[vRows]],
+                    openUcs,
                     [[sRows]],
                     [[nRows]],
                     [[aRows]],
-                    [rRows],
-                    [dRows]
+                    [rRows]
                 ] = await queryWithTimeout(Promise.all([
-                    hosxpPool.query(
-                        `SELECT COUNT(DISTINCT v.vn) as total_visits, COALESCE(SUM(v.uc_money), 0) AS total_money
-                         FROM vn_stat v
-                         LEFT JOIN ovst ov ON ov.vn = v.vn
-                         LEFT JOIN temp_authen_code td ON td.cid = v.cid
-                            AND td.status_use <> 'C'
-                            AND td.dateser = v.vstdate
-                            AND td.flag = 'D'
-                         LEFT JOIN pttype py ON py.pttype = v.pttype
-                         WHERE v.vstdate = ?
-                           AND UPPER(py.hipdata_code) = 'UCS'
-                           AND COALESCE(ov.pt_subtype, '') <> '1'
-                           AND ov.an IS NULL
-                           AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT'))
-                           AND COALESCE(v.uc_money, 0) > 0`,
-                        [queryDate]
-                    ),
+                    getOpenVisits(hosxpPool, queryDate),
                     hosxpPool.query(
                         `SELECT COUNT(DISTINCT v.vn) as service_total 
                          FROM vn_stat v
@@ -472,39 +456,19 @@ async function sendLineReplyFlexSummary(replyToken, queryDate, targetId = null) 
                          ORDER BY cnt DESC
                          LIMIT 3`,
                         [queryDate]
-                    ),
-                    hosxpPool.query(
-                        `SELECT COALESCE(NULLIF(TRIM(CONVERT(k.department USING utf8)), ''), 'ไม่ระบุจุดบริการ') as dept_name, COUNT(DISTINCT v.vn) as cnt
-                         FROM vn_stat v
-                         LEFT JOIN ovst ov ON ov.vn = v.vn
-                         LEFT JOIN kskdepartment k ON k.depcode = ov.main_dep
-                         LEFT JOIN temp_authen_code td ON td.cid = v.cid
-                            AND td.status_use <> 'C'
-                            AND td.dateser = v.vstdate
-                            AND td.flag = 'D'
-                         LEFT JOIN pttype py ON py.pttype = v.pttype
-                         WHERE v.vstdate = ?
-                           AND UPPER(py.hipdata_code) = 'UCS'
-                           AND COALESCE(ov.pt_subtype, '') <> '1'
-                           AND ov.an IS NULL
-                           AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT'))
-                           AND COALESCE(v.uc_money, 0) > 0
-                         GROUP BY dept_name
-                         ORDER BY cnt DESC
-                         LIMIT 3`,
-                        [queryDate]
                     )
                 ]), 5000);
 
                 service_total_count = sRows?.service_total || 0;
-                if (service_total_count > 0 || vRows?.total_visits > 0) {
-                    total_visits = vRows?.total_visits || 0;
-                    total_money = Number(vRows?.total_money || 0);
+                if (service_total_count > 0 || openUcs.length > 0) {
+                    const pending = summarizeOpenVisits(openUcs, { emptyLabel: 'ไม่ระบุจุดบริการ', limit: 3 });
+                    total_visits = pending.count;
+                    total_money = pending.money;
                     ucs_total = total_visits;
                     not_imported_count = nRows?.not_imported_count || 0;
                     authen_count = aRows?.authen_count || 0;
                     rights = rRows || [];
-                    ucs_departments = dRows || [];
+                    ucs_departments = pending.groups.map(group => ({ dept_name: group.group_label, cnt: group.count }));
                     dataSourceLabel = 'HOSxP Live DB (Smart Groupinsights)';
                 }
             } catch (hosxpErr) {
@@ -1040,30 +1004,10 @@ async function sendLineReplyDebtorSummary(replyToken, queryDate) {
     let ucs_departments = [];
 
     try {
-        const [[vRows]] = await hosxpPool.query(
-            `SELECT COUNT(DISTINCT v.vn) as total_visits, COALESCE(SUM(v.uc_money), 0) AS total_money
-             FROM vn_stat v
-             LEFT JOIN ovst ov ON ov.vn = v.vn
-             LEFT JOIN temp_authen_code td ON td.cid = v.cid AND td.status_use <> 'C' AND td.dateser = v.vstdate AND td.flag = 'D'
-             LEFT JOIN pttype py ON py.pttype = v.pttype
-             WHERE v.vstdate = ? AND UPPER(py.hipdata_code) = 'UCS' AND COALESCE(ov.pt_subtype, '') <> '1' AND ov.an IS NULL AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT')) AND COALESCE(v.uc_money, 0) > 0`,
-            [queryDate]
-        );
-        total_visits = vRows?.total_visits || 0;
-        total_money = Number(vRows?.total_money || 0);
-
-        const [dRows] = await hosxpPool.query(
-            `SELECT COALESCE(NULLIF(TRIM(CONVERT(k.department USING utf8)), ''), 'ไม่ระบุจุดบริการ') as dept_name, COUNT(DISTINCT v.vn) as cnt
-             FROM vn_stat v
-             LEFT JOIN ovst ov ON ov.vn = v.vn
-             LEFT JOIN kskdepartment k ON k.depcode = ov.main_dep
-             LEFT JOIN temp_authen_code td ON td.cid = v.cid AND td.status_use <> 'C' AND td.dateser = v.vstdate AND td.flag = 'D'
-             LEFT JOIN pttype py ON py.pttype = v.pttype
-             WHERE v.vstdate = ? AND UPPER(py.hipdata_code) = 'UCS' AND COALESCE(ov.pt_subtype, '') <> '1' AND ov.an IS NULL AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT')) AND COALESCE(v.uc_money, 0) > 0
-             GROUP BY dept_name ORDER BY cnt DESC LIMIT 3`,
-            [queryDate]
-        );
-        ucs_departments = dRows || [];
+        const pending = summarizeOpenVisits(await getOpenVisits(hosxpPool, queryDate), { emptyLabel: 'ไม่ระบุจุดบริการ', limit: 3 });
+        total_visits = pending.count;
+        total_money = pending.money;
+        ucs_departments = pending.groups.map(group => ({ dept_name: group.group_label, cnt: group.count }));
     } catch (err) {
         logger.warn(`⚠️ Query debtor summary error: ${err.message}`);
     }
@@ -2040,8 +1984,11 @@ app.get('/api/tracking/rights-table', authenticateToken, async (req, res) => {
                 v.uc_money,
                 v.item_money,
                 CAST(CONVERT(k.department USING utf8) AS CHAR) AS department,
+                CAST(CONVERT(t.name USING utf8) AS CHAR) AS subdistrict_name,
                 COUNT(DISTINCT v.cid) AS cc_cid
              FROM vn_stat v
+             LEFT JOIN patient p ON p.hn = v.hn
+             LEFT JOIN thaiaddress t ON t.chwpart = p.chwpart AND t.amppart = p.amppart AND t.tmbpart = p.tmbpart
              LEFT OUTER JOIN visit_pttype vp ON vp.vn = v.vn
              LEFT OUTER JOIN temp_authen_code td ON td.cid = v.cid
                 AND td.status_use <> 'C'
@@ -2057,11 +2004,23 @@ app.get('/api/tracking/rights-table', authenticateToken, async (req, res) => {
             [date]
         );
 
+        // Without the flag the page falls back to the synced status.
+        const openVns = await getOpenVisits(hosxpPool, date)
+            .then(visits => new Set(visits.map(visit => String(visit.vn))))
+            .catch(err => {
+                logger.warn(`⚠️ Open endpoint flags unavailable: ${err.message}`);
+                return null;
+            });
+
         res.json({
             success: true,
             visit_date: date,
             count: rows.length,
-            rows: rows.map(row => ({ ...row, endpoint_right: isEndpointRight({ pcode: row.pcode, pttype: row.main_pttype }) })),
+            rows: rows.map(row => ({
+                ...row,
+                endpoint_right: isEndpointRight({ pcode: row.pcode, pttype: row.main_pttype }),
+                ...(openVns ? { uc_pending: openVns.has(String(row.vn)) } : {})
+            })),
             generated_at: new Date().toISOString()
         });
     } catch (error) {
@@ -2096,45 +2055,23 @@ app.get('/api/tracking/group-insights', authenticateToken, async (req, res) => {
         const groupConfig = groupColumns[group_by] || groupColumns.department;
 
         let ucPendingByDepartment = [];
+        let livePending = null;
         try {
-            const hosxpGroupColumns = {
-                department: "COALESCE(NULLIF(TRIM(CONVERT(k.department USING utf8)), ''), 'ไม่ระบุแผนก')",
-                subdistrict: "COALESCE(NULLIF(TRIM(CONVERT(t.name USING utf8)), ''), 'ไม่ระบุตำบล')"
+            const field = group_by === 'subdistrict' ? 'subdistrict' : 'department';
+            const summary = summarizeOpenVisits(await getOpenVisits(hosxpPool, date), {
+                field,
+                emptyLabel: field === 'subdistrict' ? 'ไม่ระบุตำบล' : 'ไม่ระบุแผนก'
+            });
+            ucPendingByDepartment = summary.groups;
+            livePending = {
+                count: summary.count,
+                total_money: summary.money,
+                source: 'hosxp_open_endpoint',
+                count_type: 'distinct_vn',
+                hipdata_codes: ['UCS']
             };
-            const hosxpGroupExpression = hosxpGroupColumns[group_by] || hosxpGroupColumns.department;
-            [ucPendingByDepartment] = await hosxpPool.query(
-                `SELECT
-                    ${hosxpGroupExpression} AS group_key,
-                    ${hosxpGroupExpression} AS group_label,
-                    COUNT(DISTINCT v.vn) AS count,
-                    COALESCE(SUM(v.uc_money), 0) AS total_money,
-                    COUNT(DISTINCT CASE WHEN td.claimcode IS NULL THEN v.vn ELSE NULL END) AS red_count,
-                    COUNT(DISTINCT CASE WHEN td.claimcode IS NOT NULL THEN v.vn ELSE NULL END) AS yellow_count
-                 FROM vn_stat v
-                 LEFT JOIN ovst ov ON ov.vn = v.vn
-                 LEFT JOIN kskdepartment k ON k.depcode = ov.main_dep
-                 LEFT JOIN patient p ON p.hn = v.hn
-                 LEFT JOIN thaiaddress t ON t.chwpart = p.chwpart
-                    AND t.amppart = p.amppart
-                    AND t.tmbpart = p.tmbpart
-                 LEFT JOIN temp_authen_code td ON td.cid = v.cid
-                    AND td.status_use <> 'C'
-                    AND td.dateser = v.vstdate
-                    AND td.flag = 'D'
-                 LEFT JOIN pttype py ON py.pttype = v.pttype
-                 WHERE v.vstdate = ?
-                   AND UPPER(py.hipdata_code) = 'UCS'
-                   AND COALESCE(ov.pt_subtype, '') <> '1'
-                   AND ov.an IS NULL
-                   AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT'))
-                   AND COALESCE(v.uc_money, 0) > 0
-                 GROUP BY group_key
-                 ORDER BY count DESC, total_money DESC
-                 LIMIT 10`,
-                [date]
-            );
         } catch (hosxpError) {
-            logger.warn('HOSxP UC pending department summary unavailable:', hosxpError.message);
+            logger.warn(`HOSxP UC pending summary unavailable: ${hosxpError.message}`);
             [ucPendingByDepartment] = await trackerPool.query(
                 `SELECT
                     ${groupConfig.expression} AS group_key,
@@ -2317,7 +2254,6 @@ app.get('/api/tracking/group-insights', authenticateToken, async (req, res) => {
         );
 
         let debtorBySpp = [];
-        let hosxpDebtorTotal = null;
         try {
             const rightCardCountColumns = RIGHT_CARD_DEFINITIONS
                 .map(buildRightCardCountColumn)
@@ -2333,24 +2269,6 @@ app.get('/api/tracking/group-insights', authenticateToken, async (req, res) => {
                    AND ov.an IS NULL`,
                 [date]
             );
-            const [[hosxpDebtorSummary]] = await hosxpPool.query(
-                `SELECT
-                    COUNT(DISTINCT CASE WHEN UPPER(py.hipdata_code) = 'UCS' THEN v.vn ELSE NULL END) AS count,
-                    COALESCE(SUM(CASE WHEN UPPER(py.hipdata_code) = 'UCS' THEN v.uc_money ELSE 0 END), 0) AS total_money
-                 FROM vn_stat v
-                 LEFT JOIN ovst ov ON ov.vn = v.vn
-                 LEFT JOIN temp_authen_code td ON td.cid = v.cid
-                    AND td.status_use <> 'C'
-                    AND td.dateser = v.vstdate
-                    AND td.flag = 'D'
-                 LEFT JOIN pttype py ON py.pttype = v.pttype
-                 WHERE v.vstdate = ?
-                   AND COALESCE(ov.pt_subtype, '') <> '1'
-                   AND ov.an IS NULL
-                   AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT'))
-                   AND COALESCE(v.uc_money, 0) > 0`,
-                [date]
-            );
             const sppSummary = sppRows[0] || {};
             debtorBySpp = RIGHT_CARD_DEFINITIONS.map(definition => ({
                 key: definition.key,
@@ -2362,13 +2280,6 @@ app.get('/api/tracking/group-insights', authenticateToken, async (req, res) => {
                 group_by: 'pttype_spp_id',
                 pttype_spp_ids: definition.pttypeSppIds
             }));
-            hosxpDebtorTotal = {
-                count: Number(hosxpDebtorSummary?.count || 0),
-                total_money: Number(hosxpDebtorSummary?.total_money || 0),
-                source: 'hosxp_vn_stat',
-                count_type: 'distinct_vn',
-                hipdata_codes: ['UCS']
-            };
         } catch (hosxpError) {
             logger.warn('HOSxP debtor SPP summary unavailable:', hosxpError.message);
         }
@@ -2380,8 +2291,8 @@ app.get('/api/tracking/group-insights', authenticateToken, async (req, res) => {
             group_by: groupColumns[group_by] ? group_by : 'department',
             group_label: groupConfig.label,
             totals: {
-                ucPending: pendingTotal,
-                ucDebtor: hosxpDebtorTotal || debtorTotal,
+                ucPending: livePending || pendingTotal,
+                ucDebtor: livePending || debtorTotal,
                 serviceTotal,
                 ucTotal,
                 notImported: notImportedTotal

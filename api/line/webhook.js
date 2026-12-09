@@ -1,6 +1,7 @@
 import { trackerPool, hosxpPool } from '../../backend/db.js';
 import { extractQueryDate } from '../../backend/dateInput.js';
 import { checkLineSignature } from '../../backend/lineSignature.js';
+import { getOpenVisits, summarizeOpenVisits } from '../../backend/openEndpoints.js';
 import { buildOtherRightsFlexContents, getOtherRightsPending } from '../../backend/endpointRights.js';
 
 export function GET() {
@@ -92,7 +93,7 @@ async function fetchSummaryData(queryDate) {
     const queryWithTimeout = (promise, ms = 2000) => {
         return Promise.race([
             promise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('DB Query Timeout (2s)')), ms))
+            new Promise((_, reject) => setTimeout(() => reject(new Error(`DB Query Timeout (${ms}ms)`)), ms))
         ]);
     };
 
@@ -155,25 +156,12 @@ async function fetchSummaryData(queryDate) {
     // 2. If tracker DB had no records for queryDate, fallback to HOSxP Live DB
     if (dataSource === 'No Data' && hosxpPool) {
         try {
-            const [[vRows]] = await queryWithTimeout(hosxpPool.query(
-                `SELECT COUNT(DISTINCT v.vn) as total_visits, COALESCE(SUM(v.uc_money), 0) AS total_money
-                 FROM vn_stat v
-                 LEFT JOIN ovst ov ON ov.vn = v.vn
-                 LEFT JOIN temp_authen_code td ON td.cid = v.cid
-                    AND td.status_use <> 'C'
-                    AND td.dateser = v.vstdate
-                    AND td.flag = 'D'
-                 LEFT JOIN pttype py ON py.pttype = v.pttype
-                 WHERE v.vstdate = ?
-                   AND UPPER(py.hipdata_code) = 'UCS'
-                   AND COALESCE(ov.pt_subtype, '') <> '1'
-                   AND ov.an IS NULL
-                   AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT'))
-                   AND COALESCE(v.uc_money, 0) > 0`,
-                [queryDate]
-            ));
-            total_visits = vRows?.total_visits || 0;
-            total_money = Number(vRows?.total_money || 0);
+            const pending = summarizeOpenVisits(
+                await queryWithTimeout(getOpenVisits(hosxpPool, queryDate), 5000),
+                { emptyLabel: 'ไม่ระบุจุดบริการ', limit: 3 }
+            );
+            total_visits = pending.count;
+            total_money = pending.money;
             ucs_total = total_visits;
 
             const [[sRows]] = await hosxpPool.query(
@@ -257,28 +245,7 @@ async function fetchSummaryData(queryDate) {
             );
             rights = rRows || [];
 
-            const [dRows] = await hosxpPool.query(
-                `SELECT COALESCE(NULLIF(TRIM(CONVERT(k.department USING utf8)), ''), 'ไม่ระบุจุดบริการ') as dept_name, COUNT(DISTINCT v.vn) as cnt
-                 FROM vn_stat v
-                 LEFT JOIN ovst ov ON ov.vn = v.vn
-                 LEFT JOIN kskdepartment k ON k.depcode = ov.main_dep
-                 LEFT JOIN temp_authen_code td ON td.cid = v.cid
-                    AND td.status_use <> 'C'
-                    AND td.dateser = v.vstdate
-                    AND td.flag = 'D'
-                 LEFT JOIN pttype py ON py.pttype = v.pttype
-                 WHERE v.vstdate = ?
-                   AND UPPER(py.hipdata_code) = 'UCS'
-                   AND COALESCE(ov.pt_subtype, '') <> '1'
-                   AND ov.an IS NULL
-                   AND (td.claimcode IS NULL OR td.authen_code_type IS NULL OR UPPER(td.authen_code_type) NOT IN ('EP', 'ENDPOINT'))
-                   AND COALESCE(v.uc_money, 0) > 0
-                 GROUP BY dept_name
-                 ORDER BY cnt DESC
-                 LIMIT 3`,
-                [queryDate]
-            );
-            ucs_departments = dRows || [];
+            ucs_departments = pending.groups.map(group => ({ dept_name: group.group_label, cnt: group.count }));
             dataSource = 'HOSxP Live DB';
         } catch (err) {
             console.warn('⚠️ HOSxP Live DB query failed:', err.message);
@@ -292,7 +259,7 @@ async function fetchSummaryData(queryDate) {
         try {
             other_rights = await queryWithTimeout(getOtherRightsPending(
                 fromHosxp ? hosxpPool : trackerPool, queryDate, fromHosxp ? 'hosxp' : 'tracker'
-            ));
+            ), 5000);
         } catch (err) {
             console.warn('⚠️ อปท./การรถไฟ summary query failed:', err.message);
         }

@@ -32,7 +32,7 @@ class Select extends Element {
     get selectedIndex() { return this.options.findIndex(option => option.value === this.value); }
 }
 
-function startPage({ saveResult = 'success', run, tracker = [], pending = [], skew = null, pathname = BEHALF, today = START } = {}) {
+function startPage({ saveResult = 'success', run, tracker = [], pending = [], skew = null, drugs = false, pathname = BEHALF, today = START } = {}) {
     let clock = today;
     const errors = [];
     const timers = [];
@@ -45,7 +45,7 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], sk
         ...(skew === null ? {} : { clockSkewAt: { minutes: skew, at: today } })
     };
     const session = new Map([['nae-helper-tab', 'tab-A']]);
-    const portal = { searched: false, cardRead: false, warning: false, modal: null };
+    const portal = { searched: false, cardRead: false, warning: false, modal: null, drugs };
 
     const pid = new Element();
     const reason = new Select({ options: [{ text: 'กรุณาเลือก', value: '' }, { text: 'บัตรประจำตัวประชาชนไม่มี chip card', value: '1' }] });
@@ -79,7 +79,9 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], sk
         querySelectorAll: () => portal.modal.buttons
     });
     const body = new Element();
-    Object.defineProperty(body, 'innerText', { get: () => '' });
+    Object.defineProperty(body, 'innerText', {
+        get: () => (portal.drugs && portal.searched ? 'ข้อมูลรายละเอียดการรับยาที่ผิดปกติ !!! จำนวนทั้งหมด 1 รายการ' : '')
+    });
     const appended = [];
     body.appendChild = child => appended.push(child);
     body.contains = child => appended.includes(child);
@@ -144,7 +146,9 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], sk
     for (const script of SCRIPTS) vm.runInContext(script, context);
 
     return {
-        stored, calls, navigations, clicked, errors, tracker,
+        stored, calls, navigations, clicked, errors, tracker, portal,
+        // The page reloads between cases: a fresh form, nothing searched yet.
+        reloadPortal() { Object.assign(portal, { searched: false, cardRead: false, warning: false, modal: null }); },
         panelHtml: () => {
             const read = element => [element?.innerHTML || '', ...Object.values(element?.found || {}).map(read)].join('\n');
             return read(appended[0]);
@@ -304,4 +308,54 @@ test('opening the panel learns the server clock and applies the minimum version'
     await current.load();
     assert.doesNotMatch(current.panelHtml(), /ต้องอัปเดต/);
     assert.match(current.panelHtml(), /ส่วนเสริมเวอร์ชัน 1\.2\.0/);
+});
+
+test('a case with an abnormal-drug warning is skipped and the batch goes on', async () => {
+    const second = { ...CASE, vn: '691209000002', cid: '2222222222222' };
+    const page = startPage({ run: activeRun({ queue: [CASE, second] }), drugs: true });
+    await page.load();
+
+    assert.deepEqual(page.errors, []);
+    assert.equal(page.run().running, true, 'the batch is not stopped');
+    assert.equal(page.run().index, 1);
+    assert.match(lastResult(page), /🔎 ข้าม VN 691209000001.*รายการรับยาผิดปกติ/);
+    assert.equal(page.navigations.length, 1, 'moved on to the next case');
+    // Nothing was filled, read, saved or reported for the skipped one.
+    assert.deepEqual(page.clicked, ['search']);
+    assert.equal(page.calls.length, 0);
+
+    // Next page load: the second case has no warning and is done.
+    page.portal.drugs = false;
+    page.reloadPortal();
+    page.setPath('/authencode/other');
+    await page.load();
+    page.setPath(BEHALF);
+    await page.load();
+    assert.equal(page.run().index, 2);
+    assert.deepEqual(page.calls.map(call => JSON.parse(JSON.stringify(call.body)).vn), ['691209000002']);
+    assert.match(lastResult(page), /✅ บันทึกแล้ว VN 691209000002/);
+});
+
+test('when every remaining case is skipped the run ends and says how many', async () => {
+    const page = startPage({ run: activeRun(), drugs: true });
+    await page.load();
+    page.reloadPortal();
+    page.setPath('/authencode/other');
+    await page.load();
+    page.setPath(BEHALF);
+    await page.load();
+
+    assert.deepEqual(page.errors, []);
+    assert.equal(page.run().running, false);
+    assert.match(page.run().message, /เสร็จแล้ว: บันทึก 0\/1 ราย • ข้าม 1 ราย/);
+    assert.equal(page.calls.length, 0);
+});
+
+test('other problems still stop the whole batch', async () => {
+    const page = startPage({ run: activeRun({ queue: [CASE, { ...CASE, vn: '691209000002' }] }), saveResult: 'failure' });
+    await page.load();
+
+    assert.equal(page.run().running, false);
+    assert.equal(page.run().index, 0, 'the second case was not started');
+    assert.doesNotMatch(JSON.stringify(page.run().results), /ข้าม/);
 });

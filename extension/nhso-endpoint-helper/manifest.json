@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NHSO Endpoint Helper",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "ทำ Endpoint (ยืนยันตัวตนแทนผู้เข้ารับบริการ) อัตโนมัติด้วยเครื่องอ่านบัตร Smart Card จากรายการใน NHSO Tracker",
   "permissions": ["storage"],
   "host_permissions": [

@@ -79,7 +79,8 @@
         await waitFor(() => document.getElementById('identity-reason'), 20000, 'ผลการค้นหาผู้ป่วย');
         await sleep(800);
         const drugs = Number((/จำนวนทั้งหมด\s*([\d,]+)\s*รายการ/.exec(document.body.innerText) || [])[1]?.replace(/,/g, '') || 0);
-        if (drugs > 0) throw new Error(`มีรายการรับยาผิดปกติ ${drugs} รายการ ต้องให้เจ้าหน้าที่ตรวจเอง`);
+        // Only this case needs a person: the run skips it and goes on (needsReview).
+        if (drugs > 0) throw Object.assign(new Error(`มีรายการรับยาผิดปกติ ${drugs} รายการ ต้องให้เจ้าหน้าที่ตรวจเอง`), { needsReview: true });
     }
 
     // Claim times are Bangkok times, checked against this PC's Bangkok clock corrected
@@ -287,7 +288,8 @@
         const c = run.queue[run.index];
         if (!c) {
             run.running = false;
-            run.message = `เสร็จแล้ว: บันทึก ${run.results.filter(r => r.ok).length}/${run.queue.length} ราย`;
+            const skipped = run.results.filter(r => r.skipped).length;
+            run.message = `เสร็จแล้ว: บันทึก ${run.results.filter(r => r.ok).length}/${run.queue.length} ราย${skipped ? ` • ข้าม ${skipped} ราย (ต้องตรวจเองในเว็บ สปสช.)` : ''}`;
             await setRun(run);
             return render();
         }
@@ -304,6 +306,17 @@
         try {
             await doCase(c, run.cardMode || 'manual', setStatus);
         } catch (err) {
+            if (err.needsReview) {
+                // Nothing was filled, read or saved for this case.  Staff check it by hand later;
+                // the rest of the batch goes on, as the server bot does.
+                run.results.push({ vn: c.vn, ok: false, skipped: true, text: `🔎 ข้าม VN ${c.vn}: ${err.message}` });
+                run.index += 1;
+                run.message = `ข้าม VN ${c.vn} (ต้องตรวจเอง) แล้วทำรายถัดไป`;
+                await setRun(run);
+                await sleep(1500);
+                location.href = BEHALF_URL;
+                return;
+            }
             // Stop on the first problem: staff check it before anything else is certified.
             run.running = false;
             let held = '';

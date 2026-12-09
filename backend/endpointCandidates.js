@@ -37,6 +37,29 @@ export function chooseEndpointReason(ageYears, optionTexts, defaultReason = proc
     return optionTexts.find(text => text.trim() === defaultReason.trim()) || null;
 }
 
+/**
+ * Highest amount first, so that a run limit or the end of the day leaves the least money
+ * open.  Equal amounts keep their order (the visit time, from the query).
+ */
+export function sortByAmountDesc(rows) {
+    return rows
+        .map((row, index) => ({ row, index }))
+        .sort((a, b) => (Number(b.row.uc_money) || 0) - (Number(a.row.uc_money) || 0) || a.index - b.index)
+        .map(({ row }) => row);
+}
+
+/**
+ * Order for the people doing the cases by hand: what can be done now first, then what waits
+ * for its claim time, then what is already done.  Inside each group the order is kept.
+ */
+export function orderManualCases(cases) {
+    const group = item => (item.done ? 2 : item.ready ? 0 : 1);
+    return cases
+        .map((item, index) => ({ item, index }))
+        .sort((a, b) => group(a.item) - group(b.item) || a.index - b.index)
+        .map(({ item }) => item);
+}
+
 export async function getEndpointCandidates(visitDate) {
     const [rows] = await hosxpPool.query(
         `SELECT
@@ -67,7 +90,7 @@ export async function getEndpointCandidates(visitDate) {
          ORDER BY ov.vsttime`,
         [visitDate]
     );
-    return rows.filter(isEndpointCandidate);
+    return sortByAmountDesc(rows.filter(isEndpointCandidate));
 }
 
 /**

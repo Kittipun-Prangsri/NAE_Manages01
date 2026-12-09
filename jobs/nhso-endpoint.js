@@ -8,7 +8,7 @@ import logger from '../backend/logger.js';
 import { trackerPool } from '../backend/db.js';
 import { getPuppeteerLaunchOptions } from '../backend/puppeteerHelper.js';
 import { createSchedulerHolderId, releaseSchedulerLock } from '../backend/schedulerLock.js';
-import { bangkokNowHHMM, chooseEndpointReason, endpointTimes, formatEndOfDayReminder, getAuthenCandidates, getEndpointCandidates } from '../backend/endpointCandidates.js';
+import { bangkokNowHHMM, chooseEndpointReason, endpointTimes, formatEndOfDayReminder, getAuthenCandidates, getEndpointCandidates, orderManualCases } from '../backend/endpointCandidates.js';
 import { acquirePortalLock, PORTAL_LOCK_KEY } from './keep-alive-nhso.js';
 import { isSaveFailureText, isSaveSuccessText } from '../backend/portalMessages.js';
 import { createTelegramQrNotifier, isThaidExpiredUrl, loginWithThaid, readThaidQr, thaidOpenPageUrl } from './thaidLogin.js';
@@ -146,7 +146,8 @@ export async function listManualEndpointCases(visitDate = today()) {
             ...(({ service, claim, ready }) => ({ serviceTime: service, claimTime: claim, ready }))(endpointTimes(row.vsttime, bangkokNowHHMM()))
         });
     }
-    return cases;
+    // Candidates arrive highest amount first; the list keeps that, with what can be done now on top.
+    return orderManualCases(cases);
 }
 
 const MANUAL_METHOD_LABEL = {

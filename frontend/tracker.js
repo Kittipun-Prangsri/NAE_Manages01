@@ -430,6 +430,17 @@ export function handleGroupInsightDepartmentClick(item, onLoadCallbackObj) {
     applyTrackerDashboardFilter(type, item.groupKey, item.label || `${item.groupLabel || 'กลุ่ม'} ${item.groupKey}`, { mode }, onLoadCallbackObj);
 }
 
+// The amount shown in the endpoint list.
+const shownAmount = item => Number(item.uc_money) || Number(item.item_money) || 0;
+
+/** Highest amount first, the order the bot and the helper work in; equal amounts keep their order. */
+export function sortPendingByAmount(items) {
+    return items
+        .map((item, index) => ({ item, index }))
+        .sort((a, b) => shownAmount(b.item) - shownAmount(a.item) || a.index - b.index)
+        .map(({ item }) => item);
+}
+
 export async function openUcPendingListModal() {
     const dialog = document.getElementById('uc-pending-list-dialog');
     const tbody = document.getElementById('uc-pending-list-tbody');
@@ -466,7 +477,7 @@ export async function openUcPendingListModal() {
                              (row.check_claimcode === 'ยังไม่ได้นำเข้า' ? 'ไม่มีข้อมูลการส่ง Claim ใน Temp-Authen' : 'ข้อมูลผิดพลาดหรือซ้ำซ้อน')
             }));
 
-            pendingUcData = liveRows.filter(item => {
+            pendingUcData = sortPendingByAmount(liveRows.filter(item => {
                 const ucMoney = Number(item.uc_money) || Number(item.item_money) || 0;
                 const authenType = String(item.authen_code_type || item.pttype_note || '').toUpperCase().trim();
                 const isAuthencodeOrEmpty = authenType === 'AUTHENCODE' || authenType === '';
@@ -475,7 +486,7 @@ export async function openUcPendingListModal() {
                 return item.endpoint_right && 
                        ucMoney > 0 && 
                        isAuthencodeOrEmpty;
-            });
+            }));
         }
     } catch (err) {
         console.error('Failed to fetch real-time tracking data for modal:', err);

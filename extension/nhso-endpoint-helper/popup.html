@@ -18,12 +18,12 @@
   <h1>NHSO Endpoint Helper</h1>
   <div id="logged-in" hidden>
     <div>เข้าสู่ระบบเป็น <b id="who"></b></div>
-    <div class="hint">เปิดหน้า "ยืนยันตัวตนแทนผู้เข้ารับบริการ" ในเว็บ สปสช. แล้วใช้แผงที่มุมขวาล่าง</div>
+    <div class="hint">เปิดหน้า "ยืนยันตัวตนแทนผู้เข้ารับบริการ" ในเว็บ สปสช. แล้วใช้แผงที่มุมขวาบน</div>
     <button id="logout" class="secondary">ออกจากระบบ</button>
   </div>
   <form id="login-form" hidden>
     <label for="server">เซิร์ฟเวอร์ NHSO Tracker</label>
-    <input id="server" value="https://naeline.khostime.site">
+    <input id="server" value="https://nae.khostime.site" readonly>
     <label for="username">ชื่อผู้ใช้</label>
     <input id="username" autocomplete="username" required>
     <label for="password">รหัสผ่าน</label>
@@ -31,6 +31,7 @@
     <button type="submit">เข้าสู่ระบบ</button>
     <div id="msg" class="msg"></div>
   </form>
+  <div class="hint" id="version"></div>
   <script src="popup.js"></script>
 </body>
 </html>

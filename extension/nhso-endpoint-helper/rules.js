@@ -41,5 +41,49 @@
         return 'retry';
     }
 
-    globalThis.NaeRules = { isSaveFailureText, isSaveSuccessText, decideRun, recordOutcome, MAX_IDLE_MS };
+    // ---- clock -------------------------------------------------------------------
+    // Claim times are Bangkok times.  The PC's own timezone and clock are not trusted:
+    // the Bangkok clock is read from the PC, then corrected by how far it differed
+    // from the server's clock the last time the server told us.
+
+    const toMinutes = hhmm => { const [h, m] = String(hhmm).split(':').map(Number); return h * 60 + m; };
+
+    function bangkokParts(date) {
+        const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Bangkok', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+        }).formatToParts(date).map(part => [part.type, part.value]));
+        return { day: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
+    }
+
+    /** Minutes to add to this PC's Bangkok clock to match the server's (HH:MM), within +-12 h. */
+    function clockSkew(serverHHMM, pcDate) {
+        if (!/^\d{1,2}:\d{2}$/.test(String(serverHHMM || ''))) return 0;
+        const diff = toMinutes(serverHHMM) - bangkokParts(pcDate).minutes;
+        return ((diff + 720 + 1440) % 1440) - 720;
+    }
+
+    /** Whether the claim time (HH:MM, Bangkok) has been reached. */
+    function isClaimReady(claimHHMM, pcDate, skewMinutes = 0) {
+        if (!/^\d{1,2}:\d{2}$/.test(String(claimHHMM || ''))) return false;
+        const now = (bangkokParts(pcDate).minutes + skewMinutes + 1440) % 1440;
+        return toMinutes(claimHHMM) <= now;
+    }
+
+    // ---- versions ----------------------------------------------------------------
+    function compareVersions(a, b) {
+        const left = String(a || '0').split('.').map(Number);
+        const right = String(b || '0').split('.').map(Number);
+        for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+            const diff = (left[i] || 0) - (right[i] || 0);
+            if (diff) return Math.sign(diff);
+        }
+        return 0;
+    }
+    /** True when the server asks for a newer helper than this one (no minimum = never). */
+    const needsUpdate = (current, minimum) => Boolean(minimum) && compareVersions(current, minimum) < 0;
+
+    globalThis.NaeRules = {
+        isSaveFailureText, isSaveSuccessText, decideRun, recordOutcome, MAX_IDLE_MS,
+        bangkokDay: date => bangkokParts(date).day, clockSkew, isClaimReady, compareVersions, needsUpdate
+    };
 })();

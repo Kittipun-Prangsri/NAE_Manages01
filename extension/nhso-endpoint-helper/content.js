@@ -82,9 +82,17 @@
         if (drugs > 0) throw new Error(`มีรายการรับยาผิดปกติ ${drugs} รายการ ต้องให้เจ้าหน้าที่ตรวจเอง`);
     }
 
-    const toMinutes = hhmm => { const [h, m] = String(hhmm).split(':').map(Number); return h * 60 + m; };
-    const nowMinutes = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
-    const isReady = c => Boolean(c.claimTime) && toMinutes(c.claimTime) <= nowMinutes();
+    // Claim times are Bangkok times, checked against this PC's Bangkok clock corrected
+    // by the difference to the server's clock (see rules.js).
+    const VERSION = chrome.runtime.getManifest().version;
+    let clockSkew = 0;
+    let helperMinVersion = '';
+    const isReady = c => rules.isClaimReady(c.claimTime, new Date(), clockSkew);
+    async function loadClockSkew() {
+        const { clockSkewAt } = await chrome.storage.local.get('clockSkewAt');
+        // A skew older than two hours is not trusted: back to the PC's Bangkok clock.
+        clockSkew = clockSkewAt && Date.now() - clockSkewAt.at < 2 * 60 * 60 * 1000 ? clockSkewAt.minutes : 0;
+    }
 
     /** Hospital rule: service = HOSxP visit time, claim = visit + fixed offset (from NHSO Tracker). */
     function setTimes(c) {
@@ -267,6 +275,7 @@
     }
 
     async function continueRun() {
+        await loadClockSkew();
         const run = await getRun();
         const decision = rules.decideRun({ run, tabId, today: todayKey(), now: Date.now() });
         if (decision.action === 'expire') {
@@ -332,6 +341,11 @@
     async function loadCases() {
         const response = await api('/endpoint/manual-cases');
         if (!response?.ok) throw new Error(response?.data?.message || 'โหลดรายการไม่สำเร็จ');
+        helperMinVersion = response.data.helper?.minVersion || '';
+        if (response.data.now) {
+            clockSkew = rules.clockSkew(response.data.now, new Date());
+            await chrome.storage.local.set({ clockSkewAt: { minutes: clockSkew, at: Date.now() } });
+        }
         // Cases this PC saved but could not report yet are not offered again.
         const reportedLater = new Set((await getPending()).map(item => item.vn));
         return (response.data.cases || []).filter(c => !c.done && !reportedLater.has(c.vn));
@@ -436,7 +450,7 @@
     // patient in front of the officer: certifying (card / ThaiD) and "บันทึก/ยืนยันส่ง".
 
     const onAuthenPage = () => !onBehalfPage() && /รายงานการขอ\s*Authen\s*code/i.test(document.body?.innerText || '');
-    const todayKey = () => new Date().toLocaleDateString('sv');
+    const todayKey = () => rules.bangkokDay(new Date());
     const normalizeFilter = text => String(text || '').replace(/\s+/g, '').toLowerCase();
 
     function inputByLabel(text) {
@@ -585,6 +599,7 @@
         const list = el.querySelector('#nae-list');
         if (pendingCases.length === 0) { list.textContent = 'วันนี้ไม่มีรายการที่ต้องทำ Endpoint'; return; }
         const total = pendingCases.reduce((sum, c) => sum + Number(c.amount), 0);
+        const outdated = rules.needsUpdate(VERSION, helperMinVersion);
         // Tick the cases to do; choose who presses "ตรวจสอบข้อมูลจากบัตร Smart Card".
         const cardMode = (await chrome.storage.local.get('cardMode')).cardMode || 'manual';
         list.innerHTML = `<label style="display:block;margin-top:4px;color:#0f172a;cursor:pointer"><input type="checkbox" id="nae-all" checked> <b>เลือกทั้งหมด</b> (${pendingCases.length} ราย)</label>
@@ -596,7 +611,9 @@
                 <label style="display:block;margin-top:4px;cursor:pointer"><input type="radio" name="nae-mode" value="auto" ${cardMode === 'auto' ? 'checked' : ''}> ให้ระบบกดให้ (อัตโนมัติทั้งหมด)</label>
             </div>
             <div id="nae-sum" style="margin-top:8px;color:#0f172a"></div>
+            <div style="margin-top:4px;font-size:11px;color:#94a3b8">ส่วนเสริมเวอร์ชัน ${esc(VERSION)}</div>
             <div style="margin-top:6px;font-size:12px;color:#92400e">บัตรที่เสียบอยู่จะใช้รับรองทุกรายที่เลือก ตรวจยอดและเหตุผลก่อนกดอนุมัติ</div>
+            ${outdated ? `<div style="margin-top:8px;padding:8px;border-radius:8px;background:#fef2f2;color:#991b1b"><b>ต้องอัปเดตส่วนเสริมก่อน</b> เครื่องนี้ใช้เวอร์ชัน ${esc(VERSION)} แต่ระบบต้องการ ${esc(helperMinVersion)} ขึ้นไป (คัดลอกโฟลเดอร์ส่วนเสริมชุดใหม่ แล้วกด Reload ที่ chrome://extensions)</div>` : ''}
             <button id="nae-start" style="${btn}margin-top:10px;background:#059669;color:#fff;width:100%"></button>`;
         const selected = () => [...el.querySelectorAll('.nae-pick:checked')].map(box => pendingCases.find(c => c.vn === box.value)).filter(Boolean);
         const refresh = () => {
@@ -605,8 +622,8 @@
             el.querySelector('#nae-all').checked = chosen.length === el.querySelectorAll('.nae-pick').length;
             el.querySelector('#nae-sum').textContent = `เลือก ${chosen.length} ราย • ${sum.toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท`;
             const start = el.querySelector('#nae-start');
-            start.textContent = chosen.length ? `อนุมัติและเริ่ม (${chosen.length} ราย)` : 'เลือกอย่างน้อย 1 ราย';
-            start.disabled = chosen.length === 0;
+            start.textContent = outdated ? 'ต้องอัปเดตส่วนเสริมก่อน' : chosen.length ? `อนุมัติและเริ่ม (${chosen.length} ราย)` : 'เลือกอย่างน้อย 1 ราย';
+            start.disabled = outdated || chosen.length === 0;
         };
         el.querySelector('#nae-all').addEventListener('change', event => {
             el.querySelectorAll('.nae-pick').forEach(box => { box.checked = event.target.checked; }); // only ready cases have .nae-pick

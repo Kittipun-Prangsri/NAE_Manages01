@@ -51,3 +51,36 @@ test('Tracker answers are sorted into what to do next', () => {
     assert.equal(rules.recordOutcome({ ok: false, status: 0, data: { message: 'ติดต่อเซิร์ฟเวอร์ไม่ได้' } }), 'retry');
     assert.equal(rules.recordOutcome(undefined), 'retry');
 });
+
+test('claim time is read on the Bangkok clock, whatever the PC timezone', () => {
+    const noon = new Date('2026-12-09T05:00:00Z'); // 12:00 in Bangkok
+    assert.equal(rules.bangkokDay(noon), '2026-12-09');
+    assert.equal(rules.bangkokDay(new Date('2026-12-09T17:30:00Z')), '2026-12-10'); // 00:30 in Bangkok
+    assert.equal(rules.isClaimReady('11:59', noon), true);
+    assert.equal(rules.isClaimReady('12:00', noon), true);
+    assert.equal(rules.isClaimReady('12:01', noon), false);
+    assert.equal(rules.isClaimReady('', noon), false);
+    assert.equal(rules.isClaimReady(null, noon), false);
+});
+
+test('the skew corrects a PC clock that is wrong, also across midnight', () => {
+    const at = (hhmm) => new Date(`2026-12-09T${hhmm}:00+07:00`);
+    assert.equal(rules.clockSkew('12:45', at('12:00')), 45);
+    assert.equal(rules.clockSkew('11:00', at('12:00')), -60);
+    assert.equal(rules.clockSkew('00:10', at('23:50')), 20);
+    assert.equal(rules.clockSkew('23:50', at('00:10')), -20);
+    assert.equal(rules.clockSkew(undefined, at('12:00')), 0);
+    assert.equal(rules.clockSkew('soon', at('12:00')), 0);
+
+    assert.equal(rules.isClaimReady('12:30', at('12:00'), 45), true);
+    assert.equal(rules.isClaimReady('11:30', at('12:00'), -60), false);
+});
+
+test('a helper is outdated only when the server names a newer minimum', () => {
+    assert.equal(rules.needsUpdate('1.2.0', '1.2.0'), false);
+    assert.equal(rules.needsUpdate('1.2.0', '1.10.0'), true);
+    assert.equal(rules.needsUpdate('1.10.0', '1.9.9'), false);
+    assert.equal(rules.needsUpdate('1.1.0', '1.2'), true);
+    assert.equal(rules.needsUpdate('1.0.0', ''), false);
+    assert.equal(rules.needsUpdate('1.0.0', undefined), false);
+});

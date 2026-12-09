@@ -40,6 +40,7 @@ import { captureAndNotify } from '../jobs/capture-grafana.js';
 import { downloadNhsoReport, cleanOldDownloads } from '../jobs/download-nhso.js';
 import { thaidAppLink } from '../jobs/thaidLogin.js';
 import { buildOtherRightsFlexContents, getOtherRightsPending, isEndpointRight } from './endpointRights.js';
+import { bangkokNowHHMM } from './endpointCandidates.js';
 import { createTelegramLink, ensureUserAccessColumns, getEndpointAccess } from './telegramLink.js';
 import { ensureLogTable as ensureEndpointLogTable, listAuthenCases, listManualEndpointCases, recordManualEndpoint, runEndpointBatch } from '../jobs/nhso-endpoint.js';
 import { keepAliveNhsoSession, getNhsoSessionStatusInfo } from '../jobs/keep-alive-nhso.js';
@@ -1913,7 +1914,13 @@ app.get('/api/endpoint/manual-cases', authenticateToken, async (req, res) => {
     const access = await getEndpointAccess(req.user.username).catch(() => null);
     if (!access?.canEndpoint) return res.status(403).json({ message: 'บัญชีนี้ยังไม่ได้รับสิทธิ์ทำ Endpoint' });
     try {
-        res.json({ cases: await listManualEndpointCases() });
+        // now: the server's Bangkok clock, so the helper can correct its PC's clock.
+        // helper.minVersion: the oldest helper allowed to start runs ("" = any).
+        res.json({
+            cases: await listManualEndpointCases(),
+            now: bangkokNowHHMM(),
+            helper: { minVersion: String(process.env.ENDPOINT_HELPER_MIN_VERSION || '').trim() }
+        });
     } catch (error) {
         logger.error({ err: error.message }, 'Manual endpoint list failed:');
         res.status(500).json({ message: 'โหลดรายการไม่สำเร็จ' });
@@ -1943,7 +1950,7 @@ app.post('/api/endpoint/manual-done', authenticateToken, async (req, res) => {
         const status = req.body?.status === 'unconfirmed' ? 'save_unconfirmed' : 'saved';
         const note = typeof req.body?.note === 'string' ? req.body.note : null;
         const result = await recordManualEndpoint(vn, req.user.username, undefined, method, status, note);
-        await writeAuditLog(req, 'endpoint_manual_done', 'visit', vn, { by: req.user.username, method, status });
+        await writeAuditLog(req, 'endpoint_manual_done', 'visit', vn, { by: req.user.username, method, status, helper: String(req.get('x-helper-version') || '').slice(0, 20) });
         res.json({ success: true, ...result });
     } catch (error) {
         res.status(400).json({ message: error.message });

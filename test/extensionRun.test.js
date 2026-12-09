@@ -9,8 +9,8 @@ import vm from 'node:vm';
 const DIR = new URL('../extension/nhso-endpoint-helper/', import.meta.url);
 const SCRIPTS = ['rules.js', 'content.js'].map(name => fs.readFileSync(new URL(name, DIR), 'utf8'));
 const BEHALF = '/authencode/nhso-endpoint/create/behalf';
-// Noon by the clock of the machine running the test: the helper compares the claim time with the PC's own clock.
-const START = new Date(2026, 11, 9, 12, 0, 0).getTime();
+// Noon in Bangkok: the helper reads Bangkok time whatever the PC's timezone is.
+const START = Date.parse('2026-12-09T12:00:00+07:00');
 
 class Element {
     constructor(props = {}) {
@@ -23,7 +23,8 @@ class Element {
     contains() { return false; }
     closest() { return null; }
     appendChild(child) { this.children.push(child); }
-    querySelector() { return new Element(); }
+    // One child per selector, so what the page writes into a panel part can be read back.
+    querySelector(selector) { this.found ||= {}; return (this.found[selector] ||= new Element()); }
     querySelectorAll() { return []; }
 }
 
@@ -31,14 +32,18 @@ class Select extends Element {
     get selectedIndex() { return this.options.findIndex(option => option.value === this.value); }
 }
 
-function startPage({ saveResult = 'success', run, tracker = [], pending = [], pathname = BEHALF, today = START } = {}) {
+function startPage({ saveResult = 'success', run, tracker = [], pending = [], skew = null, pathname = BEHALF, today = START } = {}) {
     let clock = today;
     const errors = [];
     const timers = [];
     const navigations = [];
     const clicked = [];
     const calls = [];
-    const stored = { ...(run ? { run } : {}), ...(pending.length ? { pendingRecords: pending } : {}) };
+    const stored = {
+        ...(run ? { run } : {}),
+        ...(pending.length ? { pendingRecords: pending } : {}),
+        ...(skew === null ? {} : { clockSkewAt: { minutes: skew, at: today } })
+    };
     const session = new Map([['nae-helper-tab', 'tab-A']]);
     const portal = { searched: false, cardRead: false, warning: false, modal: null };
 
@@ -106,8 +111,9 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], pa
             }
         },
         runtime: {
+            getManifest: () => ({ version: '1.2.0' }),
             sendMessage: async ({ path, options }) => {
-                if (path === '/endpoint/manual-cases') return { ok: true, status: 200, data: { cases: tracker.cases || [] } };
+                if (path === '/endpoint/manual-cases') return { ok: true, status: 200, data: { cases: tracker.cases || [], now: tracker.now, helper: tracker.helper } };
                 calls.push({ path, body: options?.body });
                 // tracker.answer: how the Tracker answers every call until a test changes it.
                 return tracker.answer || tracker.done?.shift() || { ok: true, status: 200, data: {} };
@@ -139,6 +145,10 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], pa
 
     return {
         stored, calls, navigations, clicked, errors, tracker,
+        panelHtml: () => {
+            const read = element => [element?.innerHTML || '', ...Object.values(element?.found || {}).map(read)].join('\n');
+            return read(appended[0]);
+        },
         run: () => stored.run,
         setPath(path) { pathname = path; location.pathname = path; },
         // The page's own 1 s timer notices the route and calls continueRun after 1.5 s.
@@ -261,4 +271,37 @@ test('a run without a card mode asks the officer instead of pressing the card bu
 
     assert.deepEqual(page.errors, []);
     assert.equal(page.clicked.includes('card'), false, 'must not press the card button by itself');
+});
+
+test('claim time follows the server clock when the PC clock is wrong', async () => {
+    // The PC says 12:00 Bangkok.  A case claimable at 12:30 is ready if the server clock is 45 minutes ahead...
+    const later = { ...CASE, claimTime: '12:30' };
+    const ahead = startPage({ run: activeRun({ queue: [later] }), skew: 45 });
+    await ahead.load();
+    assert.equal(ahead.run().index, 1, 'ready by the corrected clock');
+
+    // ...and a case claimable at 11:30 is not ready if the server clock is an hour behind.
+    const earlier = { ...CASE, claimTime: '11:30' };
+    const behind = startPage({ run: activeRun({ queue: [earlier] }), skew: -60 });
+    await behind.load();
+    assert.equal(behind.run().running, false);
+    assert.match(lastResult(behind), /ยังไม่ถึงเวลาเบิกสิทธิ/);
+    assert.equal(behind.clicked.includes('save'), false);
+});
+
+test('opening the panel learns the server clock and applies the minimum version', async () => {
+    const cases = [{ ...CASE, claimTime: '12:30' }];
+    const page = startPage({ tracker: { cases, now: '12:45', helper: { minVersion: '9.0.0' } } });
+    await page.load();
+
+    assert.deepEqual(page.errors, []);
+    assert.equal(page.stored.clockSkewAt.minutes, 45);
+    assert.match(page.panelHtml(), /ต้องอัปเดตส่วนเสริมก่อน.*1\.2\.0.*9\.0\.0/);
+    // 12:30 is claimable by the corrected clock, so the case is offered rather than "waiting".
+    assert.doesNotMatch(page.panelHtml(), /รอถึงเวลาเบิก/);
+
+    const current = startPage({ tracker: { cases, now: '12:00', helper: { minVersion: '1.2.0' } } });
+    await current.load();
+    assert.doesNotMatch(current.panelHtml(), /ต้องอัปเดต/);
+    assert.match(current.panelHtml(), /ส่วนเสริมเวอร์ชัน 1\.2\.0/);
 });

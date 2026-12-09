@@ -1,0 +1,45 @@
+// Rules of the helper that decide what is safe to do, kept apart from the page
+// code so they can be tested.  Loaded before content.js (a classic script).
+// backend/portalMessages.js carries the same wording rules for the server bot.
+(() => {
+    // The portal's own failure wording.  "ไม่สำเร็จ" contains "สำเร็จ", so a failure
+    // must be recognised before anything is read as success.
+    const SAVE_FAILURE = /ไม่สำเร็จ|ล้มเหลว|ผิดพลาด|ไม่สามารถ|ไม่สมบูรณ์|ไม่ถูกต้อง|\b(error|fail|failed)\b/i;
+
+    const isSaveFailureText = text => SAVE_FAILURE.test(String(text || ''));
+    const isSaveSuccessText = text => !isSaveFailureText(text) && /พิมพ์|สำเร็จ/.test(String(text || ''));
+
+    // A run that made no progress for this long is abandoned, never resumed.
+    const MAX_IDLE_MS = 10 * 60 * 1000;
+
+    /**
+     * What this tab may do with the stored run.
+     *   continue: its own run, started today, still moving
+     *   expire:   a run from another day or silent too long: stop it for good
+     *   otherTab: another tab is running it: leave it alone
+     *   idle:     nothing running
+     */
+    function decideRun({ run, tabId, today, now }) {
+        if (!run?.running) return { action: 'idle' };
+        if (run.date !== today) return { action: 'expire', reason: 'เป็นงานของวันก่อน' };
+        const idle = now - (run.updatedAt || run.startedAt || 0);
+        if (idle > MAX_IDLE_MS) return { action: 'expire', reason: `ไม่มีความคืบหน้ามา ${Math.round(idle / 60000)} นาที` };
+        return run.holder === tabId ? { action: 'continue' } : { action: 'otherTab' };
+    }
+
+    /**
+     * Outcome of telling NHSO Tracker that a case was done.
+     *   recorded:   the server has it
+     *   not-listed: the server no longer lists the VN (the sync already saw it), nothing to record
+     *   login:      the sign-in expired: retrying cannot help
+     *   retry:      network or server trouble
+     */
+    function recordOutcome(response) {
+        if (response?.ok) return 'recorded';
+        if (response?.status === 400 && /ไม่พบ VN/.test(response?.data?.message || '')) return 'not-listed';
+        if (response?.status === 401) return 'login';
+        return 'retry';
+    }
+
+    globalThis.NaeRules = { isSaveFailureText, isSaveSuccessText, decideRun, recordOutcome, MAX_IDLE_MS };
+})();

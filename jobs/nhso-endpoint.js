@@ -10,6 +10,7 @@ import { getPuppeteerLaunchOptions } from '../backend/puppeteerHelper.js';
 import { createSchedulerHolderId, releaseSchedulerLock } from '../backend/schedulerLock.js';
 import { bangkokNowHHMM, chooseEndpointReason, endpointTimes, formatEndOfDayReminder, getAuthenCandidates, getEndpointCandidates } from '../backend/endpointCandidates.js';
 import { acquirePortalLock, PORTAL_LOCK_KEY } from './keep-alive-nhso.js';
+import { isSaveFailureText, isSaveSuccessText } from '../backend/portalMessages.js';
 import { createTelegramQrNotifier, isThaidExpiredUrl, loginWithThaid, readThaidQr, thaidOpenPageUrl } from './thaidLogin.js';
 
 // NHSO endpoint ("ยืนยันตัวตนแทนผู้เข้ารับบริการ") for visits that still need it.
@@ -529,7 +530,9 @@ export async function saveEndpointForm(page) {
         while (Date.now() < deadline) {
             await sleep(1000);
             state = await modalStep('inspect');
-            if (state.printable || /สำเร็จ/.test(state.text)) {
+            // A failure message must win: "ไม่สำเร็จ" also contains "สำเร็จ".
+            if (isSaveFailureText(state.text)) return { ok: false, detail: state.text };
+            if (state.printable || isSaveSuccessText(state.text)) {
                 await sleep(500);
                 // Close the print prompt with its own "ยกเลิก", not the form's.
                 await modalStep('close');

@@ -12,8 +12,19 @@
 
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const api = (path, options) => chrome.runtime.sendMessage({ type: 'api', path, options });
+    const rules = globalThis.NaeRules;
     const getRun = async () => (await chrome.storage.local.get('run')).run || null;
-    const setRun = run => chrome.storage.local.set({ run });
+    // Every write refreshes updatedAt: that is how a run shows it is still moving.
+    const setRun = run => chrome.storage.local.set({ run: { ...run, updatedAt: Date.now() } });
+    // One id per browser tab (it survives the reloads between cases): only the tab
+    // that started a run may continue it.
+    const tabId = (() => {
+        try {
+            let id = sessionStorage.getItem('nae-helper-tab');
+            if (!id) { id = Math.random().toString(36).slice(2); sessionStorage.setItem('nae-helper-tab', id); }
+            return id;
+        } catch { return Math.random().toString(36).slice(2); }
+    })();
     const onBehalfPage = () => location.pathname.includes('/nhso-endpoint/create/behalf');
     const visible = el => !!el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
 
@@ -124,9 +135,12 @@
             button.style.outlineOffset = '3px';
             await setStatus('👉 กดปุ่ม "ตรวจสอบข้อมูลจากบัตร Smart Card" (กรอบสีส้ม) เพื่อรับรองรายนี้');
             const deadline = Date.now() + MANUAL_CARD_WAIT_MS;
+            let lastBeat = Date.now();
             while (!ready()) {
                 if (Date.now() > deadline) throw new Error('รอการกดอ่านบัตรนานเกิน 3 นาที');
-                if (!(await getRun())?.running) throw new Error('หยุดโดยผู้ใช้');
+                const current = await getRun();
+                if (!current?.running) throw new Error('หยุดโดยผู้ใช้');
+                if (Date.now() - lastBeat > 15000) { await setRun(current); lastBeat = Date.now(); } // still alive
                 await sleep(500);
             }
             button.style.outline = '';
@@ -183,9 +197,13 @@
             await sleep(800);
             const modal = openModal();
             const text = modal?.innerText.replace(/\s+/g, ' ') || '';
-            if (modal && (/พิมพ์/.test(text) || /สำเร็จ/.test(text))) {
+            if (modal && rules.isSaveSuccessText(text)) {
                 buttonByText(/^(ยกเลิก|ปิด)$/, modal)?.click();
                 return;
+            }
+            if (modal && rules.isSaveFailureText(text)) {
+                // Left open for staff to read.  Whether anything was stored is unknown, so hold the case.
+                throw Object.assign(new Error(`หน้าเว็บแจ้งว่าบันทึกไม่สำเร็จ (${text.trim().slice(0, 150)}) — ให้ตรวจในเมนู "ค้นหา/ลบรายการที่ยืนยันแล้ว" ก่อน`), { unconfirmed: true });
             }
             const confirm = modal && buttonByText(/^(ยืนยัน|ตกลง|ใช่|OK|Yes)$/i, modal);
             if (confirm && confirms < 2) { confirms += 1; confirm.click(); }
@@ -205,9 +223,58 @@
 
     // ---- run loop + panel -----------------------------------------------------
 
+    // ---- telling NHSO Tracker ----------------------------------------------------
+    // A case saved on the portal must reach the Tracker or it comes back in the list
+    // and is done twice.  Failures are retried, then kept here and sent later.
+
+    const getPending = async () => (await chrome.storage.local.get('pendingRecords')).pendingRecords || [];
+    const setPending = list => chrome.storage.local.set({ pendingRecords: list });
+
+    async function send(body) {
+        try {
+            return await api('/endpoint/manual-done', { method: 'POST', body });
+        } catch (err) {
+            return { ok: false, status: 0, data: { message: err.message } };
+        }
+    }
+
+    async function recordResult(c, { status, note } = {}) {
+        const body = { vn: c.vn, method: 'extension', ...(status ? { status } : {}), ...(note ? { note } : {}) };
+        let outcome = 'retry';
+        for (const wait of [0, 1500, 4000]) {
+            if (wait) await sleep(wait);
+            outcome = rules.recordOutcome(await send(body));
+            if (outcome !== 'retry') break;
+        }
+        if (outcome === 'recorded' || outcome === 'not-listed') return { recorded: true, outcome };
+        const pending = (await getPending()).filter(item => item.vn !== c.vn);
+        await setPending([...pending, { ...body, date: todayKey() }]);
+        return { recorded: false, outcome };
+    }
+
+    /** Sends what an earlier failure left behind; stops at the first one that still fails. */
+    async function flushPendingRecords() {
+        const pending = await getPending();
+        const left = [];
+        for (const [index, item] of pending.entries()) {
+            const { date, ...body } = item;
+            const outcome = rules.recordOutcome(await send(body));
+            if (outcome === 'recorded' || outcome === 'not-listed' || date !== todayKey()) continue;
+            left.push(...pending.slice(index));
+            break;
+        }
+        if (left.length !== pending.length) await setPending(left);
+    }
+
     async function continueRun() {
         const run = await getRun();
-        if (!run || !run.running || !onBehalfPage()) return render();
+        const decision = rules.decideRun({ run, tabId, today: todayKey(), now: Date.now() });
+        if (decision.action === 'expire') {
+            // Never resume an old run: its cases may be done, or belong to another day.
+            await setRun({ ...run, running: false, message: `งานที่ค้างไว้ถูกยกเลิก (${decision.reason}) — เริ่มใหม่จากรายการวันนี้` });
+            return render();
+        }
+        if (decision.action !== 'continue' || !onBehalfPage()) return render();
         const c = run.queue[run.index];
         if (!c) {
             run.running = false;
@@ -226,31 +293,48 @@
             render();
         };
         try {
-            await doCase(c, run.cardMode || 'auto', setStatus);
-            await api('/endpoint/manual-done', { method: 'POST', body: { vn: c.vn, method: 'extension' } });
-            run.results.push({ vn: c.vn, ok: true, text: `✅ บันทึกแล้ว VN ${c.vn} (${c.amount} บาท)` });
-            run.index += 1;
-            await setRun(run);
-            await sleep(1500);
-            location.href = BEHALF_URL; // fresh form for the next case; resumes on load
+            await doCase(c, run.cardMode || 'manual', setStatus);
         } catch (err) {
             // Stop on the first problem: staff check it before anything else is certified.
             run.running = false;
+            let held = '';
             if (err.unconfirmed) {
                 // May have been saved on the portal: hold it back from the next run until checked.
-                await api('/endpoint/manual-done', { method: 'POST', body: { vn: c.vn, method: 'extension', status: 'unconfirmed', note: err.message } });
+                const record = await recordResult(c, { status: 'unconfirmed', note: err.message });
+                held = record.recorded
+                    ? ' (รายนี้ถูกพักไว้ ไม่ทำซ้ำจนกว่าผู้ดูแลระบบจะปลดล็อก)'
+                    : ' (รายนี้ถูกพักไว้ในเครื่องนี้ ยังแจ้ง NHSO Tracker ไม่สำเร็จ ระบบจะส่งซ้ำเอง — อย่าทำ VN นี้ซ้ำ)';
             }
-            run.results.push({ vn: c.vn, ok: false, text: `⛔ หยุดที่ VN ${c.vn}: ${err.message}${err.unconfirmed ? ' (รายนี้ถูกพักไว้ ไม่ทำซ้ำจนกว่าผู้ดูแลระบบจะปลดล็อก)' : ''}` });
+            run.results.push({ vn: c.vn, ok: false, text: `⛔ หยุดที่ VN ${c.vn}: ${err.message}${held}` });
             run.message = `หยุดที่ราย ${run.index + 1}/${run.queue.length}`;
             await setRun(run);
-            render();
+            return render();
         }
+        // Saved on the portal from here on.
+        const record = await recordResult(c);
+        if (!record.recorded) {
+            run.running = false;
+            run.results.push({
+                vn: c.vn, ok: true,
+                text: `⚠️ VN ${c.vn} บันทึกใน สปสช. แล้ว แต่แจ้ง NHSO Tracker ไม่สำเร็จ${record.outcome === 'login' ? ' (เข้าสู่ระบบหมดอายุ: กดไอคอนส่วนเสริมเพื่อเข้าสู่ระบบใหม่)' : ''} — ระบบจะส่งซ้ำเอง อย่าทำ VN นี้ซ้ำ`
+            });
+            run.message = `หยุดที่ราย ${run.index + 1}/${run.queue.length}: แจ้ง Tracker ไม่สำเร็จ`;
+            await setRun(run);
+            return render();
+        }
+        run.results.push({ vn: c.vn, ok: true, text: `✅ บันทึกแล้ว VN ${c.vn} (${c.amount} บาท)${record.outcome === 'not-listed' ? ' — Tracker ไม่มีรายนี้ในรายการแล้ว (ซิงก์รับทราบแล้ว)' : ''}` });
+        run.index += 1;
+        await setRun(run);
+        await sleep(1500);
+        location.href = BEHALF_URL; // fresh form for the next case; resumes on load
     }
 
     async function loadCases() {
         const response = await api('/endpoint/manual-cases');
         if (!response?.ok) throw new Error(response?.data?.message || 'โหลดรายการไม่สำเร็จ');
-        return (response.data.cases || []).filter(c => !c.done);
+        // Cases this PC saved but could not report yet are not offered again.
+        const reportedLater = new Set((await getPending()).map(item => item.vn));
+        return (response.data.cases || []).filter(c => !c.done && !reportedLater.has(c.vn));
     }
 
     let panel;
@@ -459,7 +543,7 @@
         const { authenCurrent } = await chrome.storage.local.get('authenCurrent');
         if (!authenCurrent || Date.now() - authenCurrent.at > 30 * 60 * 1000) return;
         const modal = openModal();
-        if (!modal || !/พิมพ์|สำเร็จ/.test(modal.innerText)) return;
+        if (!modal || !rules.isSaveSuccessText(modal.innerText)) return;
         const stored = (await chrome.storage.local.get('authenDone')).authenDone;
         const vns = stored?.date === todayKey() ? stored.vns : [];
         if (!vns.includes(authenCurrent.vn)) vns.push(authenCurrent.vn);
@@ -481,11 +565,13 @@
         const btn = 'border:0;border-radius:8px;padding:7px 10px;cursor:pointer;font-size:13px;';
         const log = (run?.results || []).slice(-8).map(r => `<div style="margin-top:4px">${esc(r.text)}</div>`).join('');
         if (run?.running) {
-            el.innerHTML = `<b>🩺 Endpoint อัตโนมัติ (Smart Card)</b><div style="margin-top:6px">${esc(run.message)}</div>${log}
+            const mine = run.holder === tabId;
+            el.innerHTML = `<b>🩺 Endpoint อัตโนมัติ (Smart Card)</b>${mine ? '' : '<div style="margin-top:6px;color:#92400e">แท็บอื่นกำลังทำงานอยู่ — แท็บนี้จะไม่ทำซ้ำ</div>'}<div style="margin-top:6px">${esc(run.message)}</div>${log}
                 <button id="nae-stop" style="${btn}margin-top:10px;background:#fee2e2;color:#991b1b;width:100%">หยุด</button>`;
             el.querySelector('#nae-stop').onclick = async () => { const r = await getRun(); r.running = false; r.message = 'หยุดโดยผู้ใช้'; await setRun(r); render(); };
             return;
         }
+        await flushPendingRecords(); // results an earlier failure could not send
         el.innerHTML = `<b>🩺 Endpoint ด้วยเครื่องอ่านบัตร</b>
             <div style="margin-top:6px;color:#475569">เสียบบัตรประชาชนของคุณในเครื่องอ่านบัตร และเปิดโปรแกรม Agent ของ สปสช. ก่อนเริ่ม</div>
             ${run?.message ? `<div style="margin-top:8px">${esc(run.message)}</div>${log}` : ''}
@@ -533,10 +619,12 @@
             const queue = selected();
             if (!queue.length) return;
             const mode = el.querySelector('input[name="nae-mode"]:checked')?.value || 'manual';
+            const existing = rules.decideRun({ run: await getRun(), tabId, today: todayKey(), now: Date.now() });
+            if (existing.action === 'otherTab') { alert('มีแท็บอื่นกำลังทำ Endpoint อยู่ กรุณารอให้เสร็จหรือกดหยุดในแท็บนั้นก่อน'); return; }
             const sum = queue.reduce((s, c) => s + Number(c.amount), 0);
             if (!confirm(`ยืนยันทำ Endpoint ${queue.length} ราย รวม ${sum.toFixed(2)} บาท\n${mode === 'manual' ? 'คุณจะกดอ่านบัตรเองทีละราย' : 'ระบบจะกดอ่านบัตรที่เสียบอยู่ให้ทุกราย'}`)) return;
             await chrome.storage.local.set({ cardMode: mode });
-            await setRun({ running: true, queue, cardMode: mode, index: 0, results: [], message: 'กำลังเริ่ม...', startedAt: Date.now() });
+            await setRun({ running: true, queue, cardMode: mode, index: 0, results: [], message: 'กำลังเริ่ม...', startedAt: Date.now(), date: todayKey(), holder: tabId });
             if (!onBehalfPage()) { location.href = BEHALF_URL; return; }
             continueRun();
         };

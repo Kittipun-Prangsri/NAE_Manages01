@@ -35,6 +35,7 @@ import { acquireSchedulerLock, createSchedulerHolderId, releaseSchedulerLock } f
 import { createCorsOptions, getExcelUploadLimitBytes } from './securityConfig.js';
 import { getRuntimeConfigurationStatus } from './runtimeConfig.js';
 import { applySecurityHeaders, isPublicScreenshotAccessEnabled } from './securityPolicy.js';
+import { createHostGuard } from './hostGuard.js';
 import cron from 'node-cron';
 import { captureAndNotify } from '../jobs/capture-grafana.js';
 import { downloadNhsoReport, cleanOldDownloads } from '../jobs/download-nhso.js';
@@ -70,6 +71,7 @@ const upload = multer({
 
 // Middleware
 app.disable('x-powered-by');
+app.use(createHostGuard({ publicScreenshots: isPublicScreenshotAccessEnabled() }));
 app.use(applySecurityHeaders);
 app.use(cors(createCorsOptions()));
 app.use(express.json({ limit: '1mb', verify: captureRawBody }));

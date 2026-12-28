@@ -12,6 +12,8 @@
 
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const api = (path, options) => chrome.runtime.sendMessage({ type: 'api', path, options });
+    // Counts only go to the background (OS notification / toolbar badge); never patient data.
+    const tell = message => Promise.resolve(chrome.runtime.sendMessage(message)).catch(() => {});
     const rules = globalThis.NaeRules;
     const getRun = async () => (await chrome.storage.local.get('run')).run || null;
     // Every write refreshes updatedAt: that is how a run shows it is still moving.
@@ -143,6 +145,7 @@
             button.style.outline = '4px solid #f59e0b';
             button.style.outlineOffset = '3px';
             await setStatus('👉 กดปุ่ม "ตรวจสอบข้อมูลจากบัตร Smart Card" (กรอบสีส้ม) เพื่อรับรองรายนี้');
+            if (collapsed || document.hidden) tell({ type: 'notify', event: 'card' });
             const deadline = Date.now() + MANUAL_CARD_WAIT_MS;
             let lastBeat = Date.now();
             while (!ready()) {
@@ -291,6 +294,7 @@
             const skipped = run.results.filter(r => r.skipped).length;
             run.message = `เสร็จแล้ว: บันทึก ${run.results.filter(r => r.ok).length}/${run.queue.length} ราย${skipped ? ` • ข้าม ${skipped} ราย (ต้องตรวจเองในเว็บ สปสช.)` : ''}`;
             await setRun(run);
+            tell({ type: 'notify', event: 'done', saved: run.results.filter(r => r.ok).length, total: run.queue.length, skipped });
             return render();
         }
         run.message = `ราย ${run.index + 1}/${run.queue.length}: VN ${c.vn} (${c.amount} บาท)`;
@@ -330,6 +334,7 @@
             run.results.push({ vn: c.vn, ok: false, text: `⛔ หยุดที่ VN ${c.vn}: ${err.message}${held}` });
             run.message = `หยุดที่ราย ${run.index + 1}/${run.queue.length}`;
             await setRun(run);
+            tell({ type: 'notify', event: 'stopped' });
             return render();
         }
         // Saved on the portal from here on.
@@ -342,6 +347,7 @@
             });
             run.message = `หยุดที่ราย ${run.index + 1}/${run.queue.length}: แจ้ง Tracker ไม่สำเร็จ`;
             await setRun(run);
+            tell({ type: 'notify', event: 'stopped' });
             return render();
         }
         run.results.push({ vn: c.vn, ok: true, text: `✅ บันทึกแล้ว VN ${c.vn} (${c.amount} บาท)${record.outcome === 'not-listed' ? ' — Tracker ไม่มีรายนี้ในรายการแล้ว (ซิงก์รับทราบแล้ว)' : ''}` });
@@ -643,6 +649,7 @@
             <div id="nae-list" style="margin-top:8px;color:#475569">กำลังโหลดรายการ...</div>`;
         try {
             pendingCases = await loadCases();
+            tell({ type: 'badge', count: pendingCases.length });
         } catch (err) {
             el.querySelector('#nae-list').innerHTML = `<span style="color:#b91c1c">${esc(err.message)}</span>`;
             return;

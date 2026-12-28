@@ -36,6 +36,7 @@ class Select extends Element {
 function startPage({ saveResult = 'success', run, tracker = [], pending = [], skew = null, drugs = false, pathname = BEHALF, today = START } = {}) {
     let clock = today;
     const errors = [];
+    const notices = [];
     const timers = [];
     const navigations = [];
     const clicked = [];
@@ -115,7 +116,9 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], sk
         },
         runtime: {
             getManifest: () => ({ version: '1.2.0' }),
-            sendMessage: async ({ path, options }) => {
+            sendMessage: async ({ type, path, options, ...detail }) => {
+                // Notifications and the badge go to the background, not to the Tracker.
+                if (type === 'notify' || type === 'badge') { notices.push({ type, ...detail }); return { ok: true }; }
                 if (path === '/endpoint/manual-cases') return { ok: true, status: 200, data: { cases: tracker.cases || [], now: tracker.now, helper: tracker.helper } };
                 calls.push({ path, body: options?.body });
                 // tracker.answer: how the Tracker answers every call until a test changes it.
@@ -147,7 +150,7 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], sk
     for (const script of SCRIPTS) vm.runInContext(script, context);
 
     return {
-        stored, calls, navigations, clicked, errors, tracker, portal,
+        stored, calls, notices, navigations, clicked, errors, tracker, portal,
         // The page reloads between cases: a fresh form, nothing searched yet.
         reloadPortal() { Object.assign(portal, { searched: false, cardRead: false, warning: false, modal: null }); },
         panelHtml: () => {
@@ -380,4 +383,29 @@ test('the panel has a fold button that folds it into a pill and back', async () 
     toggle.listeners.click();
     assert.equal(panel.style.display, '');
     assert.equal(toggle.textContent, '▁');
+});
+
+test('a finished run raises a notification with counts only', async () => {
+    const results = [{ vn: CASE.vn, ok: true, text: '✅ บันทึกแล้ว' }];
+    const page = startPage({ run: activeRun({ index: 1, results }) });
+    await page.load();
+
+    assert.deepEqual(page.errors, []);
+    const done = page.notices.filter(n => n.type === 'notify');
+    assert.equal(JSON.stringify(done), JSON.stringify([{ type: 'notify', event: 'done', saved: 1, total: 1, skipped: 0 }]));
+    assert.doesNotMatch(JSON.stringify(page.notices), new RegExp(CASE.vn));
+});
+
+test('a stopped run raises a notification', async () => {
+    const page = startPage({ run: activeRun(), saveResult: 'failure' });
+    await page.load();
+
+    assert.deepEqual(page.notices.filter(n => n.type === 'notify').map(n => n.event), ['stopped']);
+});
+
+test('the list of cases sets the toolbar badge to how many are left', async () => {
+    const page = startPage({ tracker: { cases: [CASE, { ...CASE, vn: '691209000002' }] } });
+    await page.load();
+
+    assert.deepEqual(page.notices.filter(n => n.type === 'badge').map(n => n.count), [2]);
 });

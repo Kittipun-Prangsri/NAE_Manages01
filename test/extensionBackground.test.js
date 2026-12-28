@@ -21,9 +21,15 @@ function area(store) {
 
 function loadBackground({ local = {}, session = {}, answer = () => ({ status: 200, body: {} }) } = {}) {
     const fetched = [];
+    const notifications = [];
+    const badges = [];
     let listener;
+    let alarmListener;
     const chrome = {
         storage: { local: area(local), session: area(session) },
+        notifications: { create: (id, options) => notifications.push({ id, ...options }), clear() {}, onClicked: { addListener() {} } },
+        action: { setBadgeText: ({ text }) => badges.push(text), setBadgeBackgroundColor() {} },
+        alarms: { create() {}, onAlarm: { addListener: fn => { alarmListener = fn; } } },
         runtime: { id: EXTENSION.id, getManifest: () => ({ version: '1.2.0' }), onMessage: { addListener: fn => { listener = fn; } } }
     };
     const fetchImpl = async (url, init) => {
@@ -33,7 +39,7 @@ function loadBackground({ local = {}, session = {}, answer = () => ({ status: 20
     };
     vm.runInContext(SCRIPT, vm.createContext({ chrome, fetch: fetchImpl, AbortSignal, JSON, Response, Promise }));
     const send = (message, sender = POPUP) => new Promise(resolve => { listener(message, sender, resolve); });
-    return { local, session, fetched, send };
+    return { local, session, fetched, send, notifications, badges, alarm: () => alarmListener({ name: 'refresh-badge' }) };
 }
 
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -114,4 +120,33 @@ test('an expired login clears the token and the signed-in user', async () => {
     background.fetched.length = 0;
     assert.equal((await background.send({ type: 'api', path: '/authen/cases' }, PORTAL_SCRIPT)).status, 401);
     assert.equal(background.fetched.length, 0);
+});
+
+test('the portal page can raise only the fixed notifications, with counts and no patient data', async () => {
+    const background = loadBackground({ session: { token: 'secret-token' } });
+
+    assert.equal((await background.send({ type: 'notify', event: 'done', saved: 2, total: 3, skipped: 1, vn: '691209000001' }, PORTAL_SCRIPT)).ok, true);
+    await background.send({ type: 'notify', event: 'something-else', title: 'phish' }, PORTAL_SCRIPT);
+    await background.send({ type: 'notify', event: 'stopped' }, PORTAL_SCRIPT);
+
+    assert.deepEqual(background.notifications.map(n => n.id), ['nae-7-done', 'nae-7-stopped']);
+    assert.match(background.notifications[0].message, /บันทึก 2\/3 ราย/);
+    assert.doesNotMatch(JSON.stringify(background.notifications), /691209000001/);
+    assert.equal((await background.send({ type: 'notify', event: 'done' }, POPUP)).ok, false, 'only the portal script may ask');
+});
+
+test('the badge shows how many cases are left and is cleared without a login', async () => {
+    const cases = [{ vn: '1' }, { vn: '2', done: true }, { vn: '3' }, { vn: '4' }];
+    const background = loadBackground({ session: { token: 't' }, local: { pendingRecords: [{ vn: '4' }] }, answer: () => ({ status: 200, body: { cases } }) });
+    await background.alarm();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(background.badges, ['2']);
+
+    await background.send({ type: 'badge', count: 5 }, PORTAL_SCRIPT);
+    assert.equal(background.badges.at(-1), '5');
+
+    const loggedOut = loadBackground();
+    await loggedOut.alarm();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(loggedOut.badges, ['']);
 });

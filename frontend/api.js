@@ -134,6 +134,14 @@ const rawApi = {
         return { ok: res.ok, status: res.status, data: await res.json() };
     },
 
+    async cancelPortalSync(token) {
+        const res = await fetch(`${API_BASE}/sync/cancel`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        return { ok: res.ok, status: res.status, data: await res.json() };
+    },
+
     async fetchSyncStatus(token) {
         const res = await fetch(`${API_BASE}/sync/status`, {
             headers: { 'Authorization': `Bearer ${token}` }

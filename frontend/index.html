@@ -1573,6 +1573,14 @@
             </div>
 
             <div class="modal-body">
+                <!-- Who started this run, and for how long -->
+                <div id="sync-run-info" class="mb-3 hidden text-[11px] font-medium text-slate-500 dark:text-slate-400"></div>
+                <!-- Shown while this run waits for another portal job to release the browser profile -->
+                <div id="sync-queue-banner"
+                    class="mb-3 hidden rounded-xl bg-amber-50 p-3 text-xs font-semibold text-amber-700 ring-1 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30">
+                    <i class="fas fa-hourglass-half mr-1"></i>
+                    <span id="sync-queue-text">รอคิว: มีงาน สปสช. อื่นใช้บราวเซอร์อยู่</span>
+                </div>
                 <div class="space-y-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
                     <!-- Step 1 -->
                     <div id="step-browser" class="flex items-center space-x-3 transition-all duration-300 p-2 rounded-xl">
@@ -1655,6 +1663,9 @@
             </div>
 
             <div class="modal-footer">
+                <button id="cancel-sync-btn" type="button" class="btn btn-danger hidden">
+                    ยกเลิกงานนี้
+                </button>
                 <button id="close-sync-progress-btn" type="button" class="btn btn-success" disabled>
                     ปิดหน้าต่างนี้
                 </button>

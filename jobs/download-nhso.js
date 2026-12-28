@@ -36,6 +36,7 @@ const __dirname = path.dirname(__filename);
  * options.chatIds: who receives the ThaiD QR in Telegram — the person who asked
  * (an empty list = web only).  Omitted = the shared TELEGRAM_CHAT_ID chats
  * (scheduled runs).
+ * options.signal: an AbortSignal; aborting stops the run and closes the browser.
  */
 export async function downloadNhsoReport(targetDateOrCallback = null, statusCallback = null, options = {}) {
     let targetDate = null;
@@ -76,10 +77,12 @@ export async function downloadNhsoReport(targetDateOrCallback = null, statusCall
         // wait for it instead of rejecting the user's request straight away.
         const lockWaitDeadline = Date.now() + 3 * 60 * 1000;
         if (!portalLockAcquired && statusCallback) statusCallback('waiting_lock', 'รอให้งานตรวจเซสชัน สปสช. ที่กำลังทำงานอยู่เสร็จก่อน...');
-        while (!portalLockAcquired && Date.now() < lockWaitDeadline) {
+        while (!portalLockAcquired && Date.now() < lockWaitDeadline && !options.signal?.aborted) {
             await new Promise(resolve => setTimeout(resolve, 5000));
+            if (options.signal?.aborted) break;
             portalLockAcquired = await acquirePortalLock(portalLockHolderId);
         }
+        if (options.signal?.aborted) throw new Error('ยกเลิกโดยผู้ใช้');
         if (!portalLockAcquired) {
             const message = 'มีงานดาวน์โหลดรายงาน สปสช. กำลังทำงานอยู่แล้ว';
             logger.warn(`ℹ️ ${message}`);
@@ -107,7 +110,11 @@ export async function downloadNhsoReport(targetDateOrCallback = null, statusCall
 
         const launchOptions = getPuppeteerLaunchOptions({ userDataDir: sessionPath });
         browser = await puppeteer.launch(launchOptions);
-        
+        // Cancelling closes the browser, which makes any in-flight page call throw.
+        const closeOnAbort = () => { browser.close().catch(() => {}); };
+        if (options.signal?.aborted) closeOnAbort();
+        else options.signal?.addEventListener('abort', closeOnAbort, { once: true });
+
         const page = await browser.newPage();
         await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
         await page.setViewport({ width: 1440, height: 900 });
@@ -239,11 +246,15 @@ export async function downloadNhsoReport(targetDateOrCallback = null, statusCall
         return { success: true, filePath };
 
     } catch (error) {
+        if (options.signal?.aborted) {
+            logger.info('🛑 Downloader cancelled by user.');
+            return { success: false, cancelled: true, error: 'ยกเลิกโดยผู้ใช้' };
+        }
         logger.error({ err: error }, '❌ Downloader Error:');
         return { success: false, error: error.message };
     } finally {
         if (browser) {
-            await browser.close();
+            await browser.close().catch(() => {});
             logger.info('🔒 Browser closed.');
         }
         fs.rmSync(runDownloadDir, { recursive: true, force: true });

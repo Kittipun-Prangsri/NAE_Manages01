@@ -87,7 +87,7 @@ export async function handleLogin(e, onLoadCallbackObj) {
             onLoadCallbackObj.loadHipdataCodes();
         }
         if (onLoadCallbackObj && typeof onLoadCallbackObj.applyPortalAccess === 'function') {
-            onLoadCallbackObj.applyPortalAccess();
+            onLoadCallbackObj.applyPortalAccess(onLoadCallbackObj);
         }
         if (onLoadCallbackObj && typeof onLoadCallbackObj.loadWeeklySummary === 'function') {
             onLoadCallbackObj.loadWeeklySummary();

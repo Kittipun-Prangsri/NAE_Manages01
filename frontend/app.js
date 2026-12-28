@@ -116,7 +116,7 @@ function init() {
         loadDashboardData();
         loadNhsoSessionStatus();
         loadHipdataCodes();
-        applyPortalAccess();
+        applyPortalAccess(callbacks);
     } else {
         ui.showLogin();
     }

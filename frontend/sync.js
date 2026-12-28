@@ -155,12 +155,14 @@ export async function handleSyncProcess(onLoadCallbackObj) {
 }
 
 /** Shows the Portal button only to people an admin enabled for portal pulls. */
-export async function applyPortalAccess() {
+export async function applyPortalAccess(onLoadCallbackObj) {
     const button = document.getElementById('auto-portal-btn');
     if (!button) return;
     try {
         const response = await api.fetchEndpointAccess(appState.token);
-        button.classList.toggle('hidden', !(response.ok && response.data.canPortal));
+        const canPortal = response.ok && response.data.canPortal;
+        button.classList.toggle('hidden', !canPortal);
+        if (canPortal) resumePortalSyncIfRunning(onLoadCallbackObj);
     } catch (err) {
         console.error('Failed to load portal access:', err);
     }
@@ -177,7 +179,41 @@ export async function handleAutoPortalSync(onLoadCallbackObj) {
         return;
     }
 
+    const response = await api.triggerPortalSync(visitDate, appState.token);
+    if (response.status === 409) {
+        // Someone's run is already going: show its progress instead of just refusing.
+        notify.warning(response.data.message || 'ระบบกำลังทำงานอยู่แล้ว');
+        if (response.data.current) await monitorPortalSync(onLoadCallbackObj);
+        return;
+    }
+    if (!response.ok) {
+        notify.error(response.data.message || 'เกิดข้อผิดพลาดในการเริ่มต้นดาวน์โหลดรายงาน');
+        return;
+    }
+    await monitorPortalSync(onLoadCallbackObj);
+}
+
+/** Re-opens the progress window if a portal sync is already running (e.g. after a page reload). */
+export async function resumePortalSyncIfRunning(onLoadCallbackObj) {
+    try {
+        const res = await api.fetchSyncStatus(appState.token);
+        if (res.ok && res.data.status === 'running') await monitorPortalSync(onLoadCallbackObj);
+    } catch (err) {
+        console.error('Failed to check running sync:', err);
+    }
+}
+
+let portalMonitorActive = false;
+
+async function monitorPortalSync(onLoadCallbackObj) {
+    if (portalMonitorActive) return;
+    portalMonitorActive = true;
+
     const syncProgressModal = document.getElementById('sync-progress-modal');
+    const syncRunInfo = document.getElementById('sync-run-info');
+    const syncQueueBanner = document.getElementById('sync-queue-banner');
+    const syncQueueText = document.getElementById('sync-queue-text');
+    const cancelSyncBtn = document.getElementById('cancel-sync-btn');
     const closeSyncProgressBtn = document.getElementById('close-sync-progress-btn');
     const syncStatusMessage = document.getElementById('sync-status-message');
     const syncProgressIcon = document.getElementById('sync-progress-icon');
@@ -195,11 +231,12 @@ export async function handleAutoPortalSync(onLoadCallbackObj) {
     const iconDownload = document.getElementById('icon-download');
     const iconSync = document.getElementById('icon-sync');
 
-    syncProgressModal.classList.remove('hidden');
     closeSyncProgressBtn.disabled = true;
+    cancelSyncBtn.classList.add('hidden');
+    syncQueueBanner.classList.add('hidden');
     syncQrContainer.classList.add('hidden');
     syncQrImage.src = '';
-    syncStatusMessage.textContent = 'กำลังเริ่มต้นเชื่อมต่อบอท...';
+    syncStatusMessage.textContent = 'กำลังตรวจสอบสถานะงาน...';
     syncProgressIcon.className = 'fas fa-sync-alt animate-spin text-emerald-500';
 
     const steps = [stepBrowser, stepAuth, stepDownload, stepSync];
@@ -241,6 +278,15 @@ export async function handleAutoPortalSync(onLoadCallbackObj) {
 
     let pollInterval = null;
     let qrInfo = null;
+    let lastData = null;
+    let lastActiveIdx = 0;
+    let failedPolls = 0;
+
+    const pad = (n) => String(n).padStart(2, '0');
+    const formatElapsed = (from) => {
+        const secs = Math.max(0, Math.round((Date.now() - new Date(from).getTime()) / 1000));
+        return `${Math.floor(secs / 60)}:${pad(secs % 60)}`;
+    };
 
     // Ticks every second so the countdown stays smooth between status polls.
     const renderQrMeta = () => {
@@ -258,99 +304,144 @@ export async function handleAutoPortalSync(onLoadCallbackObj) {
         if (qrInfo.round) parts.push(`รอบที่ ${qrInfo.round}`);
         syncQrMeta.textContent = parts.join(' • ');
     };
-    const qrTimer = setInterval(renderQrMeta, 1000);
+
+    // Who started the run and how long it (and its current step) has been going.
+    const renderRunInfo = () => {
+        if (!syncRunInfo) return;
+        if (!lastData || !lastData.startedAt) {
+            syncRunInfo.classList.add('hidden');
+            return;
+        }
+        const parts = [];
+        if (lastData.username) parts.push(`สั่งโดย ${lastData.username}`);
+        if (lastData.visitDate) parts.push(`ข้อมูลวันที่ ${lastData.visitDate}`);
+        const startedAt = new Date(lastData.startedAt);
+        parts.push(`เริ่ม ${pad(startedAt.getHours())}:${pad(startedAt.getMinutes())}`);
+        if (lastData.status === 'running') {
+            parts.push(`ผ่านมา ${formatElapsed(lastData.startedAt)}`);
+            if (lastData.stepStartedAt) parts.push(`ขั้นนี้ ${formatElapsed(lastData.stepStartedAt)}`);
+        }
+        syncRunInfo.textContent = parts.join(' • ');
+        syncRunInfo.classList.remove('hidden');
+    };
+
+    const tickTimer = setInterval(() => { renderQrMeta(); renderRunInfo(); }, 1000);
+
+    const handleCancel = async () => {
+        if (!await confirmDialog('ต้องการยกเลิกงานดึงข้อมูลนี้ใช่หรือไม่?', { title: 'ยกเลิกงาน', confirmText: 'ยกเลิกงาน' })) return;
+        cancelSyncBtn.disabled = true;
+        try {
+            const res = await api.cancelPortalSync(appState.token);
+            if (!res.ok) notify.error(res.data.message || 'ยกเลิกงานไม่สำเร็จ');
+        } catch (err) {
+            notify.error('ยกเลิกงานไม่สำเร็จ: เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
+        } finally {
+            cancelSyncBtn.disabled = false;
+        }
+    };
+    cancelSyncBtn.addEventListener('click', handleCancel);
 
     const handleClose = () => {
         if (pollInterval) {
             clearInterval(pollInterval);
             pollInterval = null;
         }
-        clearInterval(qrTimer);
+        clearInterval(tickTimer);
         syncProgressModal.classList.add('hidden');
+        syncQueueBanner.classList.add('hidden');
+        syncRunInfo.classList.add('hidden');
+        cancelSyncBtn.classList.add('hidden');
+        cancelSyncBtn.removeEventListener('click', handleCancel);
         closeSyncProgressBtn.removeEventListener('click', handleClose);
+        portalMonitorActive = false;
     };
     closeSyncProgressBtn.addEventListener('click', handleClose);
 
-    try {
-        const response = await api.triggerPortalSync(visitDate, appState.token);
-        if (response.status === 409) {
-            notify.warning(response.data.message || 'ระบบกำลังทำงานอยู่แล้ว');
-            syncProgressModal.classList.add('hidden');
-            return;
-        }
+    const stopPolling = () => {
+        clearInterval(pollInterval);
+        pollInterval = null;
+        cancelSyncBtn.classList.add('hidden');
+    };
 
-        if (!response.ok) {
-            syncStatusMessage.textContent = response.data.message || 'เกิดข้อผิดพลาดในการเริ่มต้นดาวน์โหลดรายงาน';
-            syncProgressIcon.className = 'fas fa-exclamation-triangle text-red-500';
-            closeSyncProgressBtn.disabled = false;
-            return;
-        }
+    const pollOnce = async () => {
+        try {
+            const statusRes = await api.fetchSyncStatus(appState.token);
+            if (!statusRes.ok) throw new Error(`HTTP ${statusRes.status}`);
+            failedPolls = 0;
 
-        pollInterval = setInterval(async () => {
-            try {
-                const statusRes = await api.fetchSyncStatus(appState.token);
-                if (!statusRes.ok) return;
+            const data = statusRes.data;
+            lastData = data;
+            syncStatusMessage.textContent = data.message || 'กำลังประมวลผล...';
 
-                const data = statusRes.data;
-                syncStatusMessage.textContent = data.message || 'กำลังประมวลผล...';
-
-                let activeIdx = 0;
-                if (data.step === 'starting_browser') {
-                    activeIdx = 0;
-                } else if (data.step === 'checking_session' || data.step === 'session_found' || data.step === 'generating_qr' || data.step === 'waiting_thaid_scan' || data.step === 'auth_success') {
-                    activeIdx = 1;
-                } else if (data.step === 'navigating_report' || data.step === 'searching_data' || data.step === 'downloading_file' || data.step === 'download_complete') {
-                    activeIdx = 2;
-                } else if (data.step === 'importing_database' || data.step === 'cross_checking' || data.step === 'completed') {
-                    activeIdx = 3;
-                }
-
-                setStepState(activeIdx, data.status);
-
-                if (data.step === 'waiting_thaid_scan' && data.qrCodeUrl) {
-                    if (syncQrImage.src !== data.qrCodeUrl) syncQrImage.src = data.qrCodeUrl;
-                    qrInfo = { refCode: data.qrRefCode, expiresAt: data.qrExpiresAt, round: data.qrRound };
-                    syncQrContainer.classList.remove('hidden');
-                } else {
-                    qrInfo = null;
-                    syncQrContainer.classList.add('hidden');
-                }
-                renderQrMeta();
-
-                if (data.status === 'idle') {
-                    clearInterval(pollInterval);
-                    pollInterval = null;
-                    syncProgressIcon.className = 'fas fa-exclamation-triangle text-yellow-500';
-                    syncStatusMessage.textContent = 'เซิร์ฟเวอร์รีสตาร์ทหรือกระบวนการซิงก์ถูกรีเซ็ต กรุณาลองใหม่อีกครั้ง';
-                    closeSyncProgressBtn.disabled = false;
-                } else if (data.status === 'success') {
-                    clearInterval(pollInterval);
-                    pollInterval = null;
-                    syncProgressIcon.className = 'fas fa-check-circle text-emerald-500';
-                    setStepState(4, 'success');
-                    closeSyncProgressBtn.disabled = false;
-                    if (onLoadCallbackObj && typeof onLoadCallbackObj.loadDashboardData === 'function') {
-                        await onLoadCallbackObj.loadDashboardData();
-                    }
-                    if (onLoadCallbackObj && typeof onLoadCallbackObj.loadWeeklySummary === 'function') {
-                        onLoadCallbackObj.loadWeeklySummary();
-                    }
-                } else if (data.status === 'failed') {
-                    clearInterval(pollInterval);
-                    pollInterval = null;
-                    syncProgressIcon.className = 'fas fa-times-circle text-red-500';
-                    setStepState(activeIdx, 'failed');
-                    closeSyncProgressBtn.disabled = false;
-                }
-            } catch (err) {
-                console.error('Error polling sync status:', err);
+            // Waiting for another portal job (e.g. the keep-alive) is a queue, not a browser step.
+            const queued = data.step === 'waiting_lock' || data.step === 'busy';
+            let activeIdx = lastActiveIdx;
+            if (queued) {
+                activeIdx = -1;
+            } else if (data.step === 'starting_browser') {
+                activeIdx = 0;
+            } else if (data.step === 'checking_session' || data.step === 'session_found' || data.step === 'generating_qr' || data.step === 'waiting_thaid_scan' || data.step === 'auth_success') {
+                activeIdx = 1;
+            } else if (data.step === 'navigating_report' || data.step === 'searching_data' || data.step === 'downloading_file' || data.step === 'download_complete') {
+                activeIdx = 2;
+            } else if (data.step === 'importing_database' || data.step === 'cross_checking' || data.step === 'completed') {
+                activeIdx = 3;
             }
-        }, 1500);
+            if (!queued) lastActiveIdx = Math.max(activeIdx, 0);
 
-    } catch (error) {
-        console.error('Auto portal sync error:', error);
-        syncStatusMessage.textContent = 'เกิดข้อผิดพลาดในการเชื่อมต่อกับเซิร์ฟเวอร์';
-        syncProgressIcon.className = 'fas fa-exclamation-triangle text-red-500';
-        closeSyncProgressBtn.disabled = false;
-    }
+            syncQueueBanner.classList.toggle('hidden', !(queued && data.status === 'running'));
+            if (queued && syncQueueText) syncQueueText.textContent = data.message || 'รอคิว: มีงาน สปสช. อื่นใช้บราวเซอร์อยู่';
+
+            setStepState(activeIdx, data.status);
+
+            // Cancel is offered while running, but not once the database import started.
+            const canCancel = data.status === 'running' && !['importing_database', 'cross_checking'].includes(data.step);
+            cancelSyncBtn.classList.toggle('hidden', !canCancel);
+
+            if (data.step === 'waiting_thaid_scan' && data.qrCodeUrl) {
+                if (syncQrImage.src !== data.qrCodeUrl) syncQrImage.src = data.qrCodeUrl;
+                qrInfo = { refCode: data.qrRefCode, expiresAt: data.qrExpiresAt, round: data.qrRound };
+                syncQrContainer.classList.remove('hidden');
+            } else {
+                qrInfo = null;
+                syncQrContainer.classList.add('hidden');
+            }
+            renderQrMeta();
+            renderRunInfo();
+
+            if (data.status === 'idle') {
+                stopPolling();
+                syncProgressIcon.className = 'fas fa-exclamation-triangle text-yellow-500';
+                syncStatusMessage.textContent = 'เซิร์ฟเวอร์รีสตาร์ทหรือกระบวนการซิงก์ถูกรีเซ็ต กรุณาลองใหม่อีกครั้ง';
+                closeSyncProgressBtn.disabled = false;
+            } else if (data.status === 'success') {
+                stopPolling();
+                syncProgressIcon.className = 'fas fa-check-circle text-emerald-500';
+                setStepState(4, 'success');
+                closeSyncProgressBtn.disabled = false;
+                if (onLoadCallbackObj && typeof onLoadCallbackObj.loadDashboardData === 'function') {
+                    await onLoadCallbackObj.loadDashboardData();
+                }
+                if (onLoadCallbackObj && typeof onLoadCallbackObj.loadWeeklySummary === 'function') {
+                    onLoadCallbackObj.loadWeeklySummary();
+                }
+            } else if (data.status === 'failed') {
+                stopPolling();
+                syncProgressIcon.className = data.step === 'cancelled' ? 'fas fa-ban text-slate-500' : 'fas fa-times-circle text-red-500';
+                setStepState(lastActiveIdx, 'failed');
+                closeSyncProgressBtn.disabled = false;
+            }
+        } catch (err) {
+            console.error('Error polling sync status:', err);
+            failedPolls += 1;
+            if (failedPolls >= 3) {
+                syncStatusMessage.textContent = 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กำลังลองใหม่... (งานบนเซิร์ฟเวอร์อาจยังทำงานอยู่)';
+                closeSyncProgressBtn.disabled = false;
+            }
+        }
+    };
+
+    syncProgressModal.classList.remove('hidden');
+    pollOnce();
+    pollInterval = setInterval(pollOnce, 1500);
 }

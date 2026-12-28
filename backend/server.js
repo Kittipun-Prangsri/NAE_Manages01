@@ -37,6 +37,7 @@ import { getRuntimeConfigurationStatus } from './runtimeConfig.js';
 import { applySecurityHeaders, isPublicScreenshotAccessEnabled } from './securityPolicy.js';
 import { createHostGuard } from './hostGuard.js';
 import cron from 'node-cron';
+import { randomUUID } from 'crypto';
 import { captureAndNotify } from '../jobs/capture-grafana.js';
 import { downloadNhsoReport, cleanOldDownloads } from '../jobs/download-nhso.js';
 import { thaidAppLink } from '../jobs/thaidLogin.js';
@@ -139,11 +140,17 @@ let currentSyncStatus = {
     startedAt: null
 };
 
+// Aborts the running portal download; the run id stops a cancelled run from
+// overwriting the status of a newer one.
+let currentSyncAbort = null;
+
 function checkSyncStatusTimeout() {
     if (currentSyncStatus.status === 'running' && currentSyncStatus.startedAt) {
         const diffMs = Date.now() - new Date(currentSyncStatus.startedAt).getTime();
         if (diffMs > 15 * 60 * 1000) { // 15 minutes timeout
             logger.warn('⚠️ Sync process has timed out (exceeded 15 minutes). Resetting to idle.');
+            currentSyncAbort?.abort();
+            currentSyncAbort = null;
             currentSyncStatus = {
                 status: 'failed',
                 step: 'timeout',
@@ -1633,27 +1640,37 @@ app.post('/api/sync/nhso-portal-download', authenticateToken, async (req, res) =
         // Check if there is already an active run, using timeout check first
         checkSyncStatusTimeout();
         if (currentSyncStatus.status === 'running') {
+            const running = currentSyncStatus;
+            const since = new Date(running.startedAt).toLocaleTimeString('th-TH', { timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit' });
             return res.status(409).json({
                 success: false,
-                message: 'มีกระบวนการดาวน์โหลดและประมวลผลข้อมูลกำลังทำงานอยู่ในเบื้องหลังในขณะนี้ กรุณารอให้ระบบทำงานเสร็จก่อน'
+                message: `มีงานดึงข้อมูลของ ${running.username || 'ผู้ใช้อื่น'} (วันที่ ${running.visitDate}) กำลังทำงานอยู่ตั้งแต่ ${since} น. กรุณารอให้เสร็จ หรือเปิดดูความคืบหน้า`,
+                current: running
             });
         }
 
         // Initialize state to running
+        const runId = randomUUID();
+        const abortController = new AbortController();
+        currentSyncAbort = abortController;
         currentSyncStatus = {
+            runId,
             status: 'running',
             step: 'starting_browser',
             message: 'กำลังเริ่มต้นรันบราวเซอร์เพื่อล็อกอิน สปสช....',
             qrCodeUrl: '',
             error: null,
             visitDate: visit_date,
-            startedAt: new Date()
+            username: req.user.username,
+            startedAt: new Date(),
+            stepStartedAt: new Date()
         };
 
         // Run the sync process in the background to prevent HTTP connection timeouts
         // The ThaiD QR goes to this person's Telegram if linked; it always shows on the web.
-        runManualPortalSyncInBackground(visit_date, req.user.username, access.chatId ? [access.chatId] : []).catch(err => {
+        runManualPortalSyncInBackground(visit_date, req.user.username, access.chatId ? [access.chatId] : [], { runId, signal: abortController.signal }).catch(err => {
             logger.error('❌ Error in manual portal background sync:', err);
+            if (currentSyncStatus.runId !== runId) return;
             currentSyncStatus.status = 'failed';
             currentSyncStatus.step = 'failed';
             currentSyncStatus.message = `เกิดข้อผิดพลาดในการรันระบบเบื้องหลัง: ${err.message}`;
@@ -1677,6 +1694,35 @@ app.post('/api/sync/nhso-portal-download', authenticateToken, async (req, res) =
 app.get('/api/sync/status', authenticateToken, (req, res) => {
     checkSyncStatusTimeout();
     res.json(currentSyncStatus);
+});
+
+/**
+ * Cancels the running portal sync. Admins may cancel anyone's run; others only their own.
+ */
+app.post('/api/sync/cancel', authenticateToken, (req, res) => {
+    checkSyncStatusTimeout();
+    if (currentSyncStatus.status !== 'running') {
+        return res.status(409).json({ success: false, message: 'ไม่มีงานที่กำลังทำงานอยู่' });
+    }
+    if (['importing_database', 'cross_checking'].includes(currentSyncStatus.step)) {
+        return res.status(409).json({ success: false, message: 'กำลังนำเข้าข้อมูลลงฐานข้อมูล ยกเลิกไม่ได้ กรุณารอให้เสร็จ' });
+    }
+    const isOwner = currentSyncStatus.username && currentSyncStatus.username === req.user.username;
+    if (req.user.role !== 'admin' && !isOwner) {
+        return res.status(403).json({ success: false, message: `ยกเลิกได้เฉพาะผู้สั่งงาน (${currentSyncStatus.username || '-'}) หรือผู้ดูแลระบบ` });
+    }
+    logger.warn(`🛑 Portal sync cancelled by ${req.user.username} (started by ${currentSyncStatus.username})`);
+    currentSyncAbort?.abort();
+    currentSyncAbort = null;
+    currentSyncStatus = {
+        ...currentSyncStatus,
+        status: 'failed',
+        step: 'cancelled',
+        message: `งานถูกยกเลิกโดย ${req.user.username}`,
+        qrCodeUrl: '',
+        error: 'Cancelled'
+    };
+    res.json({ success: true, message: 'ยกเลิกงานแล้ว' });
 });
 
 /**
@@ -1716,38 +1762,40 @@ app.post('/api/nhso/refresh-session', authenticateToken, async (req, res) => {
     }
 });
 
-async function runManualPortalSyncInBackground(visit_date, username = null, chatIds = []) {
+async function runManualPortalSyncInBackground(visit_date, username = null, chatIds = [], { runId = null, signal = undefined } = {}) {
+    // Only the run that owns currentSyncStatus may update it (a cancelled run must not overwrite a newer one).
+    const setStatus = (patch) => {
+        if (runId && currentSyncStatus.runId !== runId) return;
+        if (patch.step && patch.step !== currentSyncStatus.step) patch.stepStartedAt = new Date();
+        Object.assign(currentSyncStatus, patch);
+    };
     logger.info(`📥 [Background Portal Sync] Starting for date: ${visit_date}`);
     const syncRunId = await createSyncRun('nhso-portal', visit_date, username);
 
     try {
         const dlResult = await downloadNhsoReport(visit_date, (step, message, extra = null) => {
-            currentSyncStatus.step = step;
-            currentSyncStatus.message = message;
+            const patch = { step, message };
             if (step === 'waiting_thaid_scan' && extra) {
                 const qr = typeof extra === 'string' ? { qrCodeUrl: extra } : extra;
-                currentSyncStatus.qrCodeUrl = qr.qrCodeUrl || '';
-                currentSyncStatus.qrRefCode = qr.refCode || null;
-                currentSyncStatus.qrExpiresAt = qr.expiresAt || null;
-                currentSyncStatus.qrRound = qr.round || null;
+                patch.qrCodeUrl = qr.qrCodeUrl || '';
+                patch.qrRefCode = qr.refCode || null;
+                patch.qrExpiresAt = qr.expiresAt || null;
+                patch.qrRound = qr.round || null;
             }
-        }, { chatIds });
+            setStatus(patch);
+        }, { chatIds, signal });
         
         if (!dlResult.success || !dlResult.filePath) {
             logger.error(`❌ [Background Portal Sync] Download failed: ${dlResult.error}`);
             
-            currentSyncStatus.status = 'failed';
-            currentSyncStatus.step = 'failed';
-            currentSyncStatus.message = `ดาวน์โหลดรายงานไม่สำเร็จ: ${dlResult.error || 'ข้อผิดพลาดบราวเซอร์'}`;
-            currentSyncStatus.error = dlResult.error;
+            if (!dlResult.cancelled) setStatus({ status: 'failed', step: 'failed', message: `ดาวน์โหลดรายงานไม่สำเร็จ: ${dlResult.error || 'ข้อผิดพลาดบราวเซอร์'}`, error: dlResult.error });
 
             await finishSyncRun(syncRunId, 'failed', 0, 'NHSO portal download failed', dlResult.error || 'Download failed');
             return;
         }
 
         logger.info(`📥 [Background Portal Sync] Reading downloaded file: ${dlResult.filePath}`);
-        currentSyncStatus.step = 'importing_database';
-        currentSyncStatus.message = 'ดาวน์โหลดรายงานสำเร็จ กำลังอ่านไฟล์และนำเข้าข้อมูลดิบลงตาราง HOSxP...';
+        setStatus({ step: 'importing_database', message: 'ดาวน์โหลดรายงานสำเร็จ กำลังอ่านไฟล์และนำเข้าข้อมูลดิบลงตาราง HOSxP...' });
 
         const fileBuffer = fs.readFileSync(dlResult.filePath);
         const workbook = xlsx.read(fileBuffer, { type: 'buffer', cellDates: true });
@@ -1760,17 +1808,14 @@ async function runManualPortalSyncInBackground(visit_date, username = null, chat
         // นำเข้าข้อมูลและประมวลผล Sync
         await runHosxpSync(excelData, visit_date);
         
-        currentSyncStatus.step = 'cross_checking';
-        currentSyncStatus.message = 'นำเข้าข้อมูลดิบสำเร็จ กำลังประมวลผลจับคู่เปรียบเทียบสิทธิ์...';
+        setStatus({ step: 'cross_checking', message: 'นำเข้าข้อมูลดิบสำเร็จ กำลังประมวลผลจับคู่เปรียบเทียบสิทธิ์...' });
 
         const hosxpData = await getHosxpVisits(visit_date);
         const processedData = processCrossCheck(hosxpData, excelData);
         await saveTrackingResults(processedData);
         
         logger.info('✅ [Background Portal Sync] Database sync completed.');
-        currentSyncStatus.status = 'success';
-        currentSyncStatus.step = 'completed';
-        currentSyncStatus.message = `การซิงก์และประมวลผลข้อมูลเปรียบเทียบประจำวันที่ ${visit_date} สำเร็จเสร็จสิ้นแล้ว!`;
+        setStatus({ status: 'success', step: 'completed', message: `การซิงก์และประมวลผลข้อมูลเปรียบเทียบประจำวันที่ ${visit_date} สำเร็จเสร็จสิ้นแล้ว!` });
 
         // Keep only the latest Excel download as backup
         cleanOldDownloads(path.join(__dirname, '../downloads'));
@@ -1781,10 +1826,7 @@ async function runManualPortalSyncInBackground(visit_date, username = null, chat
 
     } catch (err) {
         logger.error('❌ [Background Portal Sync] Crash error:', err);
-        currentSyncStatus.status = 'failed';
-        currentSyncStatus.step = 'failed';
-        currentSyncStatus.message = `การซิงก์ขัดข้อง: ${err.message}`;
-        currentSyncStatus.error = err.message;
+        setStatus({ status: 'failed', step: 'failed', message: `การซิงก์ขัดข้อง: ${err.message}`, error: err.message });
         await finishSyncRun(syncRunId, 'failed', 0, 'NHSO portal sync crashed', err.message);
     }
 }

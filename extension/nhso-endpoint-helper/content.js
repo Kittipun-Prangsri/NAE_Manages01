@@ -1,49 +1,3 @@
-    let panel;
-    let toggle;
-    let collapsed = false;
-    let badge = '';
-
-    // The panel covers part of the portal on small windows, so it can be folded
-    // into a small pill; the choice is remembered.  A stopped run with a failure
-    // opens it again so a problem is never hidden.
-    function applyCollapsed() {
-        if (panel) panel.style.display = collapsed ? 'none' : '';
-        if (!toggle) return;
-        toggle.textContent = collapsed ? `🩺${badge ? ` ${badge}` : ''}` : '▁';
-        toggle.title = collapsed ? 'ขยายแผงส่วนเสริม' : 'ย่อแผงส่วนเสริม';
-        toggle.style.cssText = collapsed
-            ? 'position:fixed;right:16px;top:72px;z-index:2147483647;padding:6px 12px;border-radius:999px;background:#fff;color:#0f172a;border:1px solid #cbd5e1;box-shadow:0 6px 16px rgba(15,23,42,.25);font:13px system-ui,sans-serif;cursor:pointer;'
-            : 'position:fixed;right:24px;top:80px;z-index:2147483647;width:26px;height:26px;border-radius:8px;background:#f1f5f9;color:#475569;border:0;font:13px system-ui,sans-serif;cursor:pointer;line-height:26px;padding:0;';
-    }
-    function setCollapsed(value, remember = true) {
-        collapsed = value;
-        applyCollapsed();
-        if (remember) chrome.storage.local.set({ panelCollapsed: value });
-    }
-    function setBadge(text) {
-        badge = text;
-        applyCollapsed();
-    }
-
-    function ensurePanel() {
-        if (panel && document.body.contains(panel)) return panel;
-        panel = document.createElement('div');
-        panel.id = 'nae-endpoint-helper';
-        panel.style.cssText = 'position:fixed;right:16px;top:72px;z-index:2147483647;width:340px;max-width:calc(100vw - 32px);max-height:45vh;overflow:auto;background:#fff;color:#0f172a;border:1px solid #cbd5e1;border-radius:14px;box-shadow:0 12px 32px rgba(15,23,42,.25);font:13px system-ui,sans-serif;padding:12px 44px 12px 12px;';
-        document.body.appendChild(panel);
-        toggle = document.createElement('button');
-        toggle.id = 'nae-endpoint-helper-toggle';
-        toggle.type = 'button';
-        toggle.addEventListener('click', () => setCollapsed(!collapsed));
-        document.body.appendChild(toggle);
-        applyCollapsed();
-        chrome.storage.local.get('panelCollapsed').then(saved => {
-            collapsed = !!saved.panelCollapsed;
-            applyCollapsed();
-        }).catch(() => {});
-        return panel;
-    }
-
 // Runs on the NHSO portal.  On the "ยืนยันตัวตนแทนผู้เข้ารับบริการ" page it shows a
 // panel with today's endpoint cases from NHSO Tracker; after the officer approves
 // the list it does each case the way staff do by hand, letting the page's own
@@ -411,12 +365,48 @@
     }
 
     let panel;
+    let toggle;
+    let collapsed = false;
+    let badge = '';
+
+    // The panel covers part of the portal on small windows, so it can be folded
+    // into a small pill; the choice is remembered.  A stopped run with a failure
+    // opens it again so a problem is never hidden.
+    function applyCollapsed() {
+        if (panel) panel.style.display = collapsed ? 'none' : '';
+        if (!toggle) return;
+        toggle.textContent = collapsed ? `🩺${badge ? ` ${badge}` : ''}` : '▁';
+        toggle.title = collapsed ? 'ขยายแผงส่วนเสริม' : 'ย่อแผงส่วนเสริม';
+        toggle.style.cssText = collapsed
+            ? 'position:fixed;right:16px;top:72px;z-index:2147483647;padding:6px 12px;border-radius:999px;background:#fff;color:#0f172a;border:1px solid #cbd5e1;box-shadow:0 6px 16px rgba(15,23,42,.25);font:13px system-ui,sans-serif;cursor:pointer;'
+            : 'position:fixed;right:24px;top:80px;z-index:2147483647;width:26px;height:26px;border-radius:8px;background:#f1f5f9;color:#475569;border:0;font:13px system-ui,sans-serif;cursor:pointer;line-height:26px;padding:0;';
+    }
+    function setCollapsed(value, remember = true) {
+        collapsed = value;
+        applyCollapsed();
+        if (remember) chrome.storage.local.set({ panelCollapsed: value });
+    }
+    function setBadge(text) {
+        badge = text;
+        applyCollapsed();
+    }
+
     function ensurePanel() {
         if (panel && document.body.contains(panel)) return panel;
         panel = document.createElement('div');
         panel.id = 'nae-endpoint-helper';
-        panel.style.cssText = 'position:fixed;right:16px;top:72px;z-index:2147483647;width:340px;max-height:45vh;overflow:auto;background:#fff;color:#0f172a;border:1px solid #cbd5e1;border-radius:14px;box-shadow:0 12px 32px rgba(15,23,42,.25);font:13px system-ui,sans-serif;padding:12px;';
+        panel.style.cssText = 'position:fixed;right:16px;top:72px;z-index:2147483647;width:340px;max-width:calc(100vw - 32px);max-height:45vh;overflow:auto;background:#fff;color:#0f172a;border:1px solid #cbd5e1;border-radius:14px;box-shadow:0 12px 32px rgba(15,23,42,.25);font:13px system-ui,sans-serif;padding:12px 44px 12px 12px;';
         document.body.appendChild(panel);
+        toggle = document.createElement('button');
+        toggle.id = 'nae-endpoint-helper-toggle';
+        toggle.type = 'button';
+        toggle.addEventListener('click', () => setCollapsed(!collapsed));
+        document.body.appendChild(toggle);
+        applyCollapsed();
+        chrome.storage.local.get('panelCollapsed').then(saved => {
+            collapsed = !!saved.panelCollapsed;
+            applyCollapsed();
+        }).catch(() => {});
         return panel;
     }
 

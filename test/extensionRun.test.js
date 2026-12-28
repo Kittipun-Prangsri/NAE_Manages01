@@ -18,7 +18,8 @@ class Element {
     }
     getBoundingClientRect() { return this.hidden ? { width: 0, height: 0 } : { width: 10, height: 10 }; }
     click() { this.onClick?.(); }
-    focus() {} dispatchEvent() {} scrollIntoView() {} addEventListener() {} setAttribute() {}
+    focus() {} dispatchEvent() {} scrollIntoView() {} setAttribute() {}
+    addEventListener(type, fn) { (this.listeners ||= {})[type] = fn; }
     getAttribute() { return null; }
     contains() { return false; }
     closest() { return null; }
@@ -154,6 +155,7 @@ function startPage({ saveResult = 'success', run, tracker = [], pending = [], sk
             return read(appended[0]);
         },
         run: () => stored.run,
+        appended: () => appended,
         setPath(path) { pathname = path; location.pathname = path; },
         // The page's own 1 s timer notices the route and calls continueRun after 1.5 s.
         async load() {
@@ -358,4 +360,24 @@ test('other problems still stop the whole batch', async () => {
     assert.equal(page.run().running, false);
     assert.equal(page.run().index, 0, 'the second case was not started');
     assert.doesNotMatch(JSON.stringify(page.run().results), /ข้าม/);
+});
+
+test('the panel has a fold button that folds it into a pill and back', async () => {
+    const page = startPage({ run: activeRun({ running: false, results: [], message: '' }) });
+    await page.load();
+
+    const [panel, toggle] = page.appended();
+    assert.equal(panel.id, 'nae-endpoint-helper');
+    assert.equal(toggle.id, 'nae-endpoint-helper-toggle');
+    assert.equal(toggle.textContent, '▁');
+    assert.notEqual(panel.style.display, 'none');
+
+    toggle.listeners.click();
+    assert.equal(panel.style.display, 'none');
+    assert.match(toggle.textContent, /🩺/);
+    assert.equal(page.stored.panelCollapsed, true);
+
+    toggle.listeners.click();
+    assert.equal(panel.style.display, '');
+    assert.equal(toggle.textContent, '▁');
 });

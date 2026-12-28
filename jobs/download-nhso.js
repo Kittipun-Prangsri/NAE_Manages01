@@ -38,7 +38,7 @@ const __dirname = path.dirname(__filename);
  * (scheduled runs).
  * options.signal: an AbortSignal; aborting stops the run and closes the browser.
  */
-export async function downloadNhsoReport(targetDateOrCallback = null, statusCallback = null, options = {}) {
+async function runNhsoDownload(targetDateOrCallback = null, statusCallback = null, options = {}) {
     let targetDate = null;
     if (typeof targetDateOrCallback === 'function') {
         statusCallback = targetDateOrCallback;
@@ -89,6 +89,8 @@ export async function downloadNhsoReport(targetDateOrCallback = null, statusCall
             if (statusCallback) statusCallback('busy', message);
             return { success: false, busy: true, error: message };
         }
+        // Re-announce the browser step so its time limit starts after any queue wait.
+        if (statusCallback) statusCallback('starting_browser', 'กำลังรันบราวเซอร์ Puppeteer เบื้องหลัง...');
         const sessionPath = path.join(__dirname, '../puppeteer_session');
         
         // Only kill browsers using this profile; other jobs (dashboard capture) keep running.
@@ -261,6 +263,72 @@ export async function downloadNhsoReport(targetDateOrCallback = null, statusCall
         if (portalLockAcquired) {
             await releaseSchedulerLock(trackerPool, PORTAL_LOCK_KEY, portalLockHolderId);
         }
+    }
+}
+
+// How long each step may take before the run is stopped with a clear reason.
+// Steps not listed (waiting_thaid_scan, waiting_lock, busy) have their own limits.
+const STEP_TIME_LIMITS = {
+    starting_browser: { seconds: 90, label: 'เปิดบราวเซอร์' },
+    checking_session: { seconds: 60, label: 'ตรวจสอบเซสชันกับเว็บ สปสช.' },
+    session_found: { seconds: 60, label: 'โหลดเซสชันเดิม' },
+    auth_success: { seconds: 60, label: 'โหลดเซสชันหลังสแกน ThaiD' },
+    navigating_report: { seconds: 90, label: 'เปิดหน้ารายงาน' },
+    searching_data: { seconds: 90, label: 'ค้นหารายงาน' },
+    downloading_file: { seconds: 120, label: 'ดาวน์โหลดไฟล์รายงาน' }
+};
+
+/**
+ * Same contract as runNhsoDownload, plus a per-step time limit: a step that
+ * hangs stops the run (closing the browser) and reports which step it was.
+ */
+export async function downloadNhsoReport(targetDateOrCallback = null, statusCallback = null, options = {}) {
+    let targetDate = targetDateOrCallback;
+    if (typeof targetDateOrCallback === 'function') {
+        statusCallback = targetDateOrCallback;
+        targetDate = null;
+    }
+
+    const internal = new AbortController();
+    if (options.signal?.aborted) internal.abort();
+    else options.signal?.addEventListener('abort', () => internal.abort(), { once: true });
+
+    let timer = null;
+    let timedOut = null;
+    const arm = (step) => {
+        clearTimeout(timer);
+        const limit = STEP_TIME_LIMITS[step];
+        if (!limit) return;
+        timer = setTimeout(() => {
+            timedOut = { step, ...limit };
+            logger.error(`⏱️ NHSO download step "${step}" exceeded ${limit.seconds}s; stopping.`);
+            internal.abort();
+        }, limit.seconds * 1000);
+    };
+
+    const run = runNhsoDownload(targetDate, (step, message, extra) => {
+        arm(step);
+        if (statusCallback) statusCallback(step, message, extra);
+    }, { ...options, signal: internal.signal });
+
+    // After an abort the run gets a few seconds to unwind; if it is stuck
+    // (e.g. a hung database call) report the outcome without waiting for it.
+    const aborted = new Promise(resolve => internal.signal.addEventListener('abort', resolve, { once: true }))
+        .then(() => new Promise(resolve => setTimeout(() => resolve({ success: false, cancelled: true, error: 'ยกเลิกโดยผู้ใช้' }), 5000)));
+
+    try {
+        const outcome = await Promise.race([run, aborted]);
+        if (timedOut) {
+            return {
+                success: false,
+                timedOut: true,
+                step: timedOut.step,
+                error: `ขั้นตอน "${timedOut.label}" ใช้เวลาเกิน ${timedOut.seconds} วินาที จึงหยุดงาน (ตรวจ log ของ server หรือรันใหม่อีกครั้ง)`
+            };
+        }
+        return outcome;
+    } finally {
+        clearTimeout(timer);
     }
 }
 

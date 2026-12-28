@@ -38,6 +38,27 @@ const __dirname = path.dirname(__filename);
  * (scheduled runs).
  * options.signal: an AbortSignal; aborting stops the run and closes the browser.
  */
+const closing = new WeakMap();
+
+/**
+ * Closes a browser at most once and never waits forever: a second close() on a
+ * browser that is already closing can hang, which would keep the portal lock
+ * held for its whole TTL.  After 10s the browser process is killed.
+ */
+function closeBrowserOnce(browser) {
+    if (!closing.has(browser)) {
+        const done = Promise.race([
+            browser.close().catch(() => {}),
+            new Promise(resolve => setTimeout(() => {
+                try { browser.process()?.kill('SIGKILL'); } catch { /* already gone */ }
+                resolve();
+            }, 10000))
+        ]);
+        closing.set(browser, done);
+    }
+    return closing.get(browser);
+}
+
 async function runNhsoDownload(targetDateOrCallback = null, statusCallback = null, options = {}) {
     let targetDate = null;
     if (typeof targetDateOrCallback === 'function') {
@@ -113,7 +134,7 @@ async function runNhsoDownload(targetDateOrCallback = null, statusCallback = nul
         const launchOptions = getPuppeteerLaunchOptions({ userDataDir: sessionPath });
         browser = await puppeteer.launch(launchOptions);
         // Cancelling closes the browser, which makes any in-flight page call throw.
-        const closeOnAbort = () => { browser.close().catch(() => {}); };
+        const closeOnAbort = () => { closeBrowserOnce(browser); };
         if (options.signal?.aborted) closeOnAbort();
         else options.signal?.addEventListener('abort', closeOnAbort, { once: true });
 
@@ -141,6 +162,7 @@ async function runNhsoDownload(targetDateOrCallback = null, statusCallback = nul
 
         const login = await loginWithThaid(page, {
             portalUrl: url,
+            signal: options.signal,
             onQr: async ({ dataUrl, buffer, refCode, expiresAt, round, deadline, txId }) => {
                 saveQrFile(buffer, thaidQrPath);
                 const minutesLeft = Math.max(1, Math.round((deadline - Date.now()) / 60000));
@@ -256,7 +278,7 @@ async function runNhsoDownload(targetDateOrCallback = null, statusCallback = nul
         return { success: false, error: error.message };
     } finally {
         if (browser) {
-            await browser.close().catch(() => {});
+            await closeBrowserOnce(browser);
             logger.info('🔒 Browser closed.');
         }
         fs.rmSync(runDownloadDir, { recursive: true, force: true });

@@ -91,13 +91,16 @@ async function openThaidQrPage(page, portalUrl) {
 
 /**
  * Logs in through ThaiD, regenerating the QR whenever it expires.
+ * signal: an AbortSignal; aborting ends the login attempt as not authenticated.
  * onQr({ dataUrl, buffer, refCode, expiresAt, round, deadline }) is called for every new QR.
  */
-export async function loginWithThaid(page, { portalUrl, timeoutMs = getThaidTimeoutMs(), onQr } = {}) {
+export async function loginWithThaid(page, { portalUrl, timeoutMs = getThaidTimeoutMs(), onQr, signal } = {}) {
     const deadline = Date.now() + timeoutMs;
     let round = 0;
+    // A cancelled run (signal) or a closed page must stop the loops at once.
+    const stopped = () => signal?.aborted || page.isClosed();
 
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !stopped()) {
         let state;
         try {
             state = await openThaidQrPage(page, portalUrl);
@@ -125,7 +128,7 @@ export async function loginWithThaid(page, { portalUrl, timeoutMs = getThaidTime
         }
 
         // Wait for scan, expiry, or the overall deadline.
-        while (Date.now() < deadline) {
+        while (Date.now() < deadline && !stopped()) {
             const url = page.url();
             if (isPortalAuthenticatedUrl(url)) {
                 logger.info(`🎉 [ThaiD] Scan confirmed after ${round} QR round(s).`);
